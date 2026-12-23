@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram 定时重复发送消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      1.0.0
-// @description  在 Telegram Web (K/A版) 当前聊天窗口中按固定频率发送重复消息，支持一键检查更新
+// @version      1.0.1
+// @description  在 Telegram Web (K/A版) 当前聊天窗口中按固定频率发送重复消息，支持限流自动延迟与一键检查更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -19,13 +19,18 @@
     const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js';
 
     let timerId = null;
+    let watchTimerId = null;
+    let isRunning = false;
     let sentCount = 0;
+    let currentMsg = '';
+    let baseIntervalMs = 5000;
+    const seenMsgIds = new Set();
 
     // 1. 创建悬浮控制面板
     function createUI() {
         if (document.getElementById('tg-auto-sender-panel')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.0';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.1';
 
         const panel = document.createElement('div');
         panel.id = 'tg-auto-sender-panel';
@@ -57,7 +62,7 @@
                 <textarea id="tg-as-msg" rows="3" placeholder="输入要重复发送的消息..." style="width:100%; box-sizing:border-box; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:6px; padding:6px; resize:vertical; margin-bottom:8px; font-family:inherit; font-size:13px;"></textarea>
                 <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
                     <label for="tg-as-interval">间隔(秒):</label>
-                    <input id="tg-as-interval" type="number" min="5" value="60" style="width:70px; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:4px;">
+                    <input id="tg-as-interval" type="number" min="1" step="0.5" value="5" style="width:70px; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:4px;">
                 </div>
                 <div style="display:flex; gap:8px; margin-bottom:8px;">
                     <button id="tg-as-start" style="flex:1; background:#3390ec; color:#fff; border:none; border-radius:6px; padding:6px; cursor:pointer; font-weight:bold;">开始发送</button>
@@ -69,7 +74,6 @@
 
         document.body.appendChild(panel);
 
-        // 折叠/展开逻辑
         const toggleBtn = document.getElementById('tg-as-toggle-min');
         const bodyDiv = document.getElementById('tg-as-body');
         toggleBtn.addEventListener('click', () => {
@@ -83,7 +87,7 @@
         document.getElementById('tg-as-stop').addEventListener('click', stopSending);
     }
 
-    // 2. 获取当前版本的输入框和发送按钮
+    // 2. 获取输入框、发送按钮和接收到的消息气泡
     function getInputBox() {
         return document.querySelector('.input-message-input[contenteditable="true"]') ||
                document.querySelector('#editable-message-text');
@@ -95,7 +99,62 @@
                document.querySelector('button[title="Send Message"]');
     }
 
-    // 3. 执行单次发送
+    function getIncomingBubbles() {
+        // Web K 接收消息 || Web A 接收消息
+        const webK = document.querySelectorAll('.bubble.is-in');
+        if (webK.length > 0) return Array.from(webK);
+        return Array.from(document.querySelectorAll('.Message:not(.own)'));
+    }
+
+    function getBubbleId(el) {
+        return el.getAttribute('data-mid') ||
+               el.getAttribute('data-message-id') ||
+               el.id ||
+               el.innerText.trim().slice(0, 60);
+    }
+
+    // 3. 监听机器人回复逻辑
+    function markExistingMessagesSeen() {
+        seenMsgIds.clear();
+        getIncomingBubbles().forEach(el => {
+            const id = getBubbleId(el);
+            if (id) seenMsgIds.add(id);
+        });
+    }
+
+    function checkIncomingReplies() {
+        if (!isRunning) return;
+
+        const bubbles = getIncomingBubbles();
+        // 只检查最新的 5 条接收消息，保证性能
+        const recent = bubbles.slice(-5);
+
+        for (const el of recent) {
+            const id = getBubbleId(el);
+            if (!id || seenMsgIds.has(id)) continue;
+            seenMsgIds.add(id);
+
+            const text = (el.innerText || '').trim();
+
+            // 规则 1：队列已满 -> 无视，继续按原计划发送
+            if (text.includes('当前验证队列已满')) {
+                continue;
+            }
+
+            // 规则 2：发送过快 -> 按提示秒数 + 0.3s 缓冲延迟下一次发送
+            const rateMatch = text.match(/您发送消息过快[！!]?\s*请等待\s*([\d.]+)\s*秒/);
+            if (rateMatch) {
+                const waitSec = parseFloat(rateMatch[1]);
+                if (!isNaN(waitSec) && waitSec > 0) {
+                    const delayMs = Math.ceil((waitSec + 0.3) * 1000);
+                    scheduleNext(delayMs);
+                    updateStatus(`触发限流，延迟 ${(waitSec + 0.3).toFixed(1)} 秒后继续（已发 ${sentCount} 次）`, '#ff9800');
+                }
+            }
+        }
+    }
+
+    // 4. 执行单次发送与动态调度
     function sendMessage(text) {
         const inputBox = getInputBox();
         if (!inputBox) {
@@ -123,56 +182,85 @@
             }
 
             sentCount++;
-            updateStatus(`运行中（已发送 ${sentCount} 次）`, '#4caf50');
+            if (isRunning) {
+                updateStatus(`运行中（已发送 ${sentCount} 次）`, '#4caf50');
+            }
         }, 150);
 
         return true;
     }
 
-    // 4. 启动与停止控制
+    function scheduleNext(delayMs) {
+        if (timerId) {
+            clearTimeout(timerId);
+            timerId = null;
+        }
+        if (!isRunning) return;
+
+        timerId = setTimeout(() => {
+            if (!isRunning) return;
+            sendMessage(currentMsg);
+            scheduleNext(baseIntervalMs);
+        }, delayMs);
+    }
+
+    // 5. 启动与停止控制
     function startSending() {
         const msg = document.getElementById('tg-as-msg').value.trim();
-        const intervalSec = parseInt(document.getElementById('tg-as-interval').value, 10);
+        const intervalSec = parseFloat(document.getElementById('tg-as-interval').value);
 
         if (!msg) {
             alert('请先输入要发送的消息内容！');
             return;
         }
-        if (isNaN(intervalSec) || intervalSec < 5) {
-            alert('为避免触发风控，间隔时间请至少设置为 5 秒！');
+        if (isNaN(intervalSec) || intervalSec < 1) {
+            alert('间隔时间请至少设置为 1 秒！');
             return;
         }
 
+        currentMsg = msg;
+        baseIntervalMs = Math.round(intervalSec * 1000);
         sentCount = 0;
+        isRunning = true;
+
+        markExistingMessagesSeen();
         toggleButtons(true);
 
-        sendMessage(msg);
-        timerId = setInterval(() => {
-            sendMessage(msg);
-        }, intervalSec * 1000);
+        // 启动回复监听（每 300ms 检查一次新回复）
+        if (watchTimerId) clearInterval(watchTimerId);
+        watchTimerId = setInterval(checkIncomingReplies, 300);
+
+        // 立即发送第一条，并排程下一条
+        sendMessage(currentMsg);
+        scheduleNext(baseIntervalMs);
     }
 
     function stopSending() {
+        isRunning = false;
         if (timerId) {
-            clearInterval(timerId);
+            clearTimeout(timerId);
             timerId = null;
+        }
+        if (watchTimerId) {
+            clearInterval(watchTimerId);
+            watchTimerId = null;
         }
         toggleButtons(false);
         updateStatus(`已停止（共发送 ${sentCount} 次）`, '#aaa');
     }
 
-    function toggleButtons(isRunning) {
+    function toggleButtons(running) {
         const startBtn = document.getElementById('tg-as-start');
         const stopBtn = document.getElementById('tg-as-stop');
 
-        startBtn.disabled = isRunning;
-        startBtn.style.background = isRunning ? '#555' : '#3390ec';
-        startBtn.style.cursor = isRunning ? 'not-allowed' : 'pointer';
+        startBtn.disabled = running;
+        startBtn.style.background = running ? '#555' : '#3390ec';
+        startBtn.style.cursor = running ? 'not-allowed' : 'pointer';
 
-        stopBtn.disabled = !isRunning;
-        stopBtn.style.background = isRunning ? '#e53935' : '#555';
-        stopBtn.style.color = isRunning ? '#fff' : '#ccc';
-        stopBtn.style.cursor = isRunning ? 'pointer' : 'not-allowed';
+        stopBtn.disabled = !running;
+        stopBtn.style.background = running ? '#e53935' : '#555';
+        stopBtn.style.color = running ? '#fff' : '#ccc';
+        stopBtn.style.cursor = running ? 'pointer' : 'not-allowed';
     }
 
     function updateStatus(text, color) {
@@ -183,7 +271,7 @@
         }
     }
 
-    // 5. 一键检查更新逻辑
+    // 6. 一键检查更新逻辑
     function isNewerVersion(remote, local) {
         const r = remote.split('.').map(Number);
         const l = local.split('.').map(Number);
