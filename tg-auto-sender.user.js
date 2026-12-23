@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram 定时重复发送消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      1.0.3
+// @version      1.0.4
 // @description  在 Telegram Web (K/A版) 当前聊天窗口中按固定频率发送重复消息，支持自定义回复检测规则与一键检查更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
@@ -50,7 +50,6 @@
     function saveConfig() {
         const msgEl = document.getElementById('tg-as-msg');
         const intervalEl = document.getElementById('tg-as-interval');
-        const enableEl = document.getElementById('tg-as-enable-rules');
         const delayKwEl = document.getElementById('tg-as-delay-kw');
         const delayBufEl = document.getElementById('tg-as-delay-buf');
         const ignoreKwEl = document.getElementById('tg-as-ignore-kw');
@@ -61,7 +60,7 @@
         config = {
             msg: msgEl.value,
             interval: parseFloat(intervalEl.value) || 5,
-            enableRules: enableEl.checked,
+            enableRules: !!config.enableRules,
             delayKeywords: delayKwEl.value,
             delayBuffer: isNaN(parseFloat(delayBufEl.value)) ? 0.3 : parseFloat(delayBufEl.value),
             ignoreKeywords: ignoreKwEl.value,
@@ -71,6 +70,22 @@
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
         } catch (e) {}
+    }
+
+    function renderRuleToggleBtn() {
+        const btn = document.getElementById('tg-as-enable-rules');
+        if (!btn) return;
+        if (config.enableRules) {
+            btn.textContent = '规则: 开';
+            btn.style.background = '#2e7d32';
+            btn.style.color = '#ffffff';
+            btn.style.borderColor = '#4caf50';
+        } else {
+            btn.textContent = '规则: 关';
+            btn.style.background = '#3a3a3a';
+            btn.style.color = '#aaaaaa';
+            btn.style.borderColor = '#555555';
+        }
     }
 
     function parseLines(str) {
@@ -84,7 +99,7 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-panel')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.3';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.4';
 
         const panel = document.createElement('div');
         panel.id = 'tg-auto-sender-panel';
@@ -108,9 +123,9 @@
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; font-weight:bold;">
                 <span>TG 定时发送器 <span style="font-size:11px; color:#888; font-weight:normal;">v${currentVer}</span></span>
                 <div style="display:flex; align-items:center; gap:8px;">
-                    <button id="tg-as-toggle-settings" title="回复规则设置" style="background:none; border:none; color:#bbb; cursor:pointer; font-size:12px; padding:0;">规则</button>
-                    <button id="tg-as-update" title="检查更新" style="background:none; border:none; color:#3390ec; cursor:pointer; font-size:12px; padding:0;">更新</button>
-                    <button id="tg-as-toggle-min" title="折叠/展开" style="background:none; border:none; color:#aaa; cursor:pointer; font-size:14px; padding:0 2px;">—</button>
+                    <button id="tg-as-toggle-settings" type="button" title="回复规则设置" style="background:none; border:none; color:#bbb; cursor:pointer; font-size:12px; padding:0;">规则</button>
+                    <button id="tg-as-update" type="button" title="检查更新" style="background:none; border:none; color:#3390ec; cursor:pointer; font-size:12px; padding:0;">更新</button>
+                    <button id="tg-as-toggle-min" type="button" title="折叠/展开" style="background:none; border:none; color:#aaa; cursor:pointer; font-size:14px; padding:0 2px;">—</button>
                 </div>
             </div>
 
@@ -122,9 +137,7 @@
                         <label for="tg-as-interval">间隔(秒):</label>
                         <input id="tg-as-interval" type="number" min="1" step="0.5" style="width:64px; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:3px 5px;">
                     </div>
-                    <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:#ccc; cursor:pointer;">
-                        <input id="tg-as-enable-rules" type="checkbox"> 启用规则
-                    </label>
+                    <button id="tg-as-enable-rules" type="button" style="border:1px solid #4caf50; border-radius:4px; padding:3px 8px; font-size:12px; cursor:pointer; line-height:1.2;"></button>
                 </div>
 
                 <!-- 可折叠的自定义回复规则区 -->
@@ -150,8 +163,8 @@
                 </div>
 
                 <div style="display:flex; gap:8px; margin-bottom:8px;">
-                    <button id="tg-as-start" style="flex:1; background:#3390ec; color:#fff; border:none; border-radius:6px; padding:6px; cursor:pointer; font-weight:bold;">开始发送</button>
-                    <button id="tg-as-stop" disabled style="flex:1; background:#555; color:#ccc; border:none; border-radius:6px; padding:6px; cursor:not-allowed;">停止</button>
+                    <button id="tg-as-start" type="button" style="flex:1; background:#3390ec; color:#fff; border:none; border-radius:6px; padding:6px; cursor:pointer; font-weight:bold;">开始发送</button>
+                    <button id="tg-as-stop" type="button" disabled style="flex:1; background:#555; color:#ccc; border:none; border-radius:6px; padding:6px; cursor:not-allowed;">停止</button>
                 </div>
                 <div id="tg-as-status" style="font-size:12px; color:#aaa; line-height:1.4;">状态：未运行（已发送 0 次）</div>
             </div>
@@ -161,17 +174,25 @@
 
         document.getElementById('tg-as-msg').value = config.msg;
         document.getElementById('tg-as-interval').value = config.interval;
-        document.getElementById('tg-as-enable-rules').checked = config.enableRules;
         document.getElementById('tg-as-delay-kw').value = config.delayKeywords;
         document.getElementById('tg-as-delay-buf').value = config.delayBuffer;
         document.getElementById('tg-as-ignore-kw').value = config.ignoreKeywords;
         document.getElementById('tg-as-stop-kw').value = config.stopKeywords;
+        renderRuleToggleBtn();
 
-        ['tg-as-msg', 'tg-as-interval', 'tg-as-enable-rules', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
+        ['tg-as-msg', 'tg-as-interval', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
             .forEach(id => {
                 document.getElementById(id).addEventListener('change', saveConfig);
                 document.getElementById(id).addEventListener('input', saveConfig);
             });
+
+        document.getElementById('tg-as-enable-rules').addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            config.enableRules = !config.enableRules;
+            renderRuleToggleBtn();
+            saveConfig();
+        });
 
         const toggleBtn = document.getElementById('tg-as-toggle-min');
         const bodyDiv = document.getElementById('tg-as-body');
@@ -394,7 +415,7 @@
         }
     }
 
-    // 6. 一键检查更新逻辑（使用 GM_openInTab 绕过弹窗拦截）
+    // 6. 一键检查更新逻辑
     function isNewerVersion(remote, local) {
         const r = remote.split('.').map(Number);
         const l = local.split('.').map(Number);
