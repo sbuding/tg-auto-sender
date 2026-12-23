@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram 定时重复发送消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      2.0.0
-// @description  Liquid Glass 液态玻璃悬浮面板：在 Telegram Web (K/A版) 按固定频率发送重复消息，支持自定义回复规则与一键更新
+// @version      2.1.0
+// @description  Liquid Glass 液态玻璃悬浮面板：在 Telegram Web (K/A版) 按固定频率发送重复消息，支持自定义回复规则、自动点击按钮与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -24,6 +24,7 @@
         msg: '',
         interval: 5,
         enableRules: true,
+        clickKeywords: '继续验证',
         delayKeywords: '您发送消息过快',
         delayBuffer: 0.3,
         ignoreKeywords: '当前验证队列已满',
@@ -44,6 +45,7 @@
     let baseIntervalMs = 5000;
     let currentStateType = 'idle'; // idle | running | waiting | error
     const seenMsgIds = new Set();
+    const clickedMsgIds = new Set();
 
     function loadConfig() {
         try {
@@ -57,6 +59,7 @@
         if (!shadow) return;
         const msgEl = shadow.getElementById('tg-as-msg');
         const intervalEl = shadow.getElementById('tg-as-interval');
+        const clickKwEl = shadow.getElementById('tg-as-click-kw');
         const delayKwEl = shadow.getElementById('tg-as-delay-kw');
         const delayBufEl = shadow.getElementById('tg-as-delay-buf');
         const ignoreKwEl = shadow.getElementById('tg-as-ignore-kw');
@@ -65,6 +68,7 @@
         if (msgEl) {
             config.msg = msgEl.value;
             config.interval = parseFloat(intervalEl.value) || 5;
+            config.clickKeywords = clickKwEl.value;
             config.delayKeywords = delayKwEl.value;
             config.delayBuffer = isNaN(parseFloat(delayBufEl.value)) ? 0.3 : parseFloat(delayBufEl.value);
             config.ignoreKeywords = ignoreKwEl.value;
@@ -148,7 +152,6 @@
             --pill-bg: rgba(18, 20, 26, 0.8);
         }
 
-        /* 完整液态玻璃面板 */
         .panel {
             width: 304px;
             background: var(--glass-bg);
@@ -168,7 +171,6 @@
             display: none;
         }
 
-        /* 灵动胶囊折叠态 */
         .pill {
             display: none;
             align-items: center;
@@ -190,20 +192,10 @@
             transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
         }
 
-        .pill:hover {
-            transform: scale(1.03);
-        }
+        .pill:hover { transform: scale(1.03); }
+        .pill:active { cursor: grabbing; transform: scale(0.98); }
+        .pill.visible { display: inline-flex; }
 
-        .pill:active {
-            cursor: grabbing;
-            transform: scale(0.98);
-        }
-
-        .pill.visible {
-            display: inline-flex;
-        }
-
-        /* 顶部拖拽栏 */
         .header {
             display: flex;
             align-items: center;
@@ -212,10 +204,7 @@
             cursor: grab;
             padding: 2px 2px 0;
         }
-
-        .header:active {
-            cursor: grabbing;
-        }
+        .header:active { cursor: grabbing; }
 
         .brand {
             display: flex;
@@ -272,7 +261,6 @@
             border-color: transparent;
         }
 
-        /* 呼吸状态点 */
         .dot {
             width: 8px;
             height: 8px;
@@ -294,9 +282,7 @@
             animation: pulse-amber 1.4s infinite;
         }
 
-        .dot.error {
-            background: var(--danger);
-        }
+        .dot.error { background: var(--danger); }
 
         @keyframes pulse-green {
             0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
@@ -310,7 +296,6 @@
             100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
         }
 
-        /* 输入框与自定义细滚动条 */
         textarea, input[type="number"] {
             font-family: inherit;
             color: var(--text-primary);
@@ -327,17 +312,14 @@
             background: var(--surface-hover);
         }
 
-        textarea::placeholder {
-            color: var(--text-muted);
-        }
+        textarea::placeholder { color: var(--text-muted); }
 
-        textarea::-webkit-scrollbar {
-            width: 5px;
-        }
-        textarea::-webkit-scrollbar-track {
-            background: transparent;
-        }
-        textarea::-webkit-scrollbar-thumb {
+        textarea::-webkit-scrollbar,
+        .rules-drawer::-webkit-scrollbar { width: 5px; }
+        textarea::-webkit-scrollbar-track,
+        .rules-drawer::-webkit-scrollbar-track { background: transparent; }
+        textarea::-webkit-scrollbar-thumb,
+        .rules-drawer::-webkit-scrollbar-thumb {
             background: var(--scroll-thumb);
             border-radius: 99px;
         }
@@ -353,7 +335,6 @@
             display: block;
         }
 
-        /* Bento 控件行 */
         .bento-row {
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -388,7 +369,6 @@
             border-radius: 8px;
         }
 
-        /* iOS 26 风格弹性开关 */
         .switch {
             position: relative;
             width: 36px;
@@ -402,9 +382,7 @@
             transition: background 0.25s ease;
         }
 
-        .switch[aria-checked="true"] {
-            background: var(--success);
-        }
+        .switch[aria-checked="true"] { background: var(--success); }
 
         .switch-thumb {
             position: absolute;
@@ -418,11 +396,8 @@
             transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
         }
 
-        .switch[aria-checked="true"] .switch-thumb {
-            transform: translateX(16px);
-        }
+        .switch[aria-checked="true"] .switch-thumb { transform: translateX(16px); }
 
-        /* 规则抽屉 */
         .rules-drawer {
             display: none;
             background: var(--surface-bg);
@@ -430,24 +405,20 @@
             border-radius: 14px;
             padding: 10px;
             margin-bottom: 10px;
+            max-height: 260px;
+            overflow-y: auto;
             animation: slideDown 0.2s cubic-bezier(0.22, 1, 0.36, 1);
         }
 
-        .rules-drawer.open {
-            display: block;
-        }
+        .rules-drawer.open { display: block; }
 
         @keyframes slideDown {
             from { opacity: 0; transform: translateY(-6px); }
             to { opacity: 1; transform: translateY(0); }
         }
 
-        .rule-group {
-            margin-bottom: 9px;
-        }
-        .rule-group:last-child {
-            margin-bottom: 0;
-        }
+        .rule-group { margin-bottom: 9px; }
+        .rule-group:last-child { margin-bottom: 0; }
 
         .rule-header {
             display: flex;
@@ -458,6 +429,7 @@
             font-weight: 600;
         }
 
+        .tag-blue { color: var(--accent); }
         .tag-amber { color: var(--warning); }
         .tag-slate { color: var(--text-secondary); }
         .tag-green { color: var(--success); }
@@ -481,7 +453,6 @@
             color: var(--text-muted);
         }
 
-        /* 一体化空间主按钮 */
         .cta-btn {
             width: 100%;
             height: 38px;
@@ -503,13 +474,8 @@
             transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), filter 0.2s ease, background 0.25s ease;
         }
 
-        .cta-btn:hover {
-            filter: brightness(1.06);
-        }
-
-        .cta-btn:active {
-            transform: scale(0.97);
-        }
+        .cta-btn:hover { filter: brightness(1.06); }
+        .cta-btn:active { transform: scale(0.97); }
 
         .cta-btn.running {
             background: linear-gradient(135deg, #ef4444 0%, #f43f5e 100%);
@@ -518,7 +484,6 @@
                 0 6px 16px -4px var(--danger-glow);
         }
 
-        /* 底部状态栏 */
         .status-bar {
             margin-top: 10px;
             padding: 7px 10px;
@@ -543,7 +508,7 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-host')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.0.0';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.1.0';
 
         hostEl = document.createElement('div');
         hostEl.id = 'tg-auto-sender-host';
@@ -558,7 +523,6 @@
             hostEl.style.bottom = 'auto';
         }
 
-        // 防止在面板内输入时触发 Telegram 全局快捷键
         ['keydown', 'keyup', 'keypress'].forEach(evt => {
             hostEl.addEventListener(evt, e => e.stopPropagation());
         });
@@ -567,13 +531,11 @@
         shadow.innerHTML = `
             <style>${STYLES}</style>
             <div class="root" id="tg-as-root" data-theme="${config.theme || 'light'}">
-                <!-- 灵动胶囊折叠态 -->
                 <div class="pill" id="tg-as-pill" title="点击展开面板 / 拖动位置">
                     <span class="dot" id="tg-as-pill-dot"></span>
                     <span id="tg-as-pill-text">TG 助手</span>
                 </div>
 
-                <!-- 完整液态玻璃主面板 -->
                 <div class="panel" id="tg-as-panel">
                     <div class="header" id="tg-as-drag-handle" title="按住拖动位置">
                         <div class="brand">
@@ -605,6 +567,14 @@
                     </div>
 
                     <div class="rules-drawer" id="tg-as-rules-drawer">
+                        <div class="rule-group">
+                            <div class="rule-header">
+                                <span class="tag-blue">自动点击按钮关键词</span>
+                                <span style="font-size:10.5px; color:var(--text-muted); font-weight:400;">每行一个</span>
+                            </div>
+                            <textarea class="rule-textarea" id="tg-as-click-kw" rows="2" placeholder="例如：继续验证"></textarea>
+                        </div>
+
                         <div class="rule-group">
                             <div class="rule-header">
                                 <span class="tag-amber">智能延迟关键词</span>
@@ -649,23 +619,21 @@
         // 回填配置
         shadow.getElementById('tg-as-msg').value = config.msg;
         shadow.getElementById('tg-as-interval').value = config.interval;
+        shadow.getElementById('tg-as-click-kw').value = config.clickKeywords;
         shadow.getElementById('tg-as-delay-kw').value = config.delayKeywords;
         shadow.getElementById('tg-as-delay-buf').value = config.delayBuffer;
         shadow.getElementById('tg-as-ignore-kw').value = config.ignoreKeywords;
         shadow.getElementById('tg-as-stop-kw').value = config.stopKeywords;
 
-        // 恢复折叠态
         applyCollapsedState(!!config.collapsed);
 
-        // 自动保存输入
-        ['tg-as-msg', 'tg-as-interval', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
+        ['tg-as-msg', 'tg-as-interval', 'tg-as-click-kw', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
             .forEach(id => {
                 const el = shadow.getElementById(id);
                 el.addEventListener('change', saveConfig);
                 el.addEventListener('input', saveConfig);
             });
 
-        // 规则开关
         const ruleSwitch = shadow.getElementById('tg-as-enable-rules');
         ruleSwitch.addEventListener('click', () => {
             config.enableRules = !config.enableRules;
@@ -673,7 +641,6 @@
             saveConfig();
         });
 
-        // 主题切换
         const themeBtn = shadow.getElementById('tg-as-theme-btn');
         const rootEl = shadow.getElementById('tg-as-root');
         themeBtn.addEventListener('click', () => {
@@ -683,7 +650,6 @@
             saveConfig();
         });
 
-        // 规则抽屉展开/收起
         const rulesBtn = shadow.getElementById('tg-as-rules-btn');
         const rulesDrawer = shadow.getElementById('tg-as-rules-drawer');
         rulesBtn.addEventListener('click', () => {
@@ -691,23 +657,19 @@
             rulesBtn.classList.toggle('active', isOpen);
         });
 
-        // 收起 / 展开灵动胶囊
         shadow.getElementById('tg-as-min-btn').addEventListener('click', () => {
             config.collapsed = true;
             applyCollapsedState(true);
             saveConfig();
         });
 
-        // 检查更新
         shadow.getElementById('tg-as-update-btn').addEventListener('click', checkUpdate);
 
-        // 开始 / 停止一体化按钮
         shadow.getElementById('tg-as-cta').addEventListener('click', () => {
             if (isRunning) stopSending();
             else startSending();
         });
 
-        // 启用拖拽（顶部栏 & 灵动胶囊）
         setupDrag(shadow.getElementById('tg-as-drag-handle'), false);
         setupDrag(shadow.getElementById('tg-as-pill'), true);
     }
@@ -794,12 +756,16 @@
                el.innerText.trim().slice(0, 60);
     }
 
-    // 3. 回复规则检测
+    // 3. 回复规则检测 + 自动点击选项按钮
     function markExistingMessagesSeen() {
         seenMsgIds.clear();
+        clickedMsgIds.clear();
         getIncomingBubbles().forEach(el => {
             const id = getBubbleId(el);
-            if (id) seenMsgIds.add(id);
+            if (id) {
+                seenMsgIds.add(id);
+                clickedMsgIds.add(id);
+            }
         });
     }
 
@@ -813,9 +779,31 @@
         return null;
     }
 
+    function tryAutoClickButton(bubbleEl, bubbleId, clickList) {
+        if (!clickList.length || clickedMsgIds.has(bubbleId)) return;
+
+        // 兼容 Web K (.reply-markup-button) 与 Web A (.InlineButtons button)
+        const buttons = bubbleEl.querySelectorAll('.reply-markup-button, .InlineButtons button, .reply-markup button');
+        if (!buttons.length) return;
+
+        for (const btn of buttons) {
+            const btnText = (btn.innerText || btn.textContent || '').trim();
+            const hitKw = clickList.find(kw => btnText.includes(kw));
+            if (hitKw) {
+                clickedMsgIds.add(bubbleId);
+                setTimeout(() => {
+                    btn.click();
+                    updateStatus(`已自动点击「${hitKw}」· 已发 ${sentCount} 次`, 'running');
+                }, 200);
+                return;
+            }
+        }
+    }
+
     function checkIncomingReplies() {
         if (!isRunning || !config.enableRules) return;
 
+        const clickList = parseLines(config.clickKeywords);
         const ignoreList = parseLines(config.ignoreKeywords);
         const delayList = parseLines(config.delayKeywords);
         const stopList = parseLines(config.stopKeywords);
@@ -824,7 +812,12 @@
 
         for (const el of recent) {
             const id = getBubbleId(el);
-            if (!id || seenMsgIds.has(id)) continue;
+            if (!id) continue;
+
+            // 独立检测新消息中的内联选项按钮
+            tryAutoClickButton(el, id, clickList);
+
+            if (seenMsgIds.has(id)) continue;
             seenMsgIds.add(id);
 
             const text = (el.innerText || '').trim();
