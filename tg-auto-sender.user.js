@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram 定时重复发送消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      1.0.2
+// @version      1.0.3
 // @description  在 Telegram Web (K/A版) 当前聊天窗口中按固定频率发送重复消息，支持自定义回复检测规则与一键检查更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
@@ -9,6 +9,7 @@
 // @updateURL    https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js
 // @downloadURL  https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js
 // @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
 // @grant        GM_info
 // @connect      raw.githubusercontent.com
 // ==/UserScript==
@@ -83,7 +84,7 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-panel')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.2';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.3';
 
         const panel = document.createElement('div');
         panel.id = 'tg-auto-sender-panel';
@@ -158,7 +159,6 @@
 
         document.body.appendChild(panel);
 
-        // 回填已保存的配置
         document.getElementById('tg-as-msg').value = config.msg;
         document.getElementById('tg-as-interval').value = config.interval;
         document.getElementById('tg-as-enable-rules').checked = config.enableRules;
@@ -167,14 +167,12 @@
         document.getElementById('tg-as-ignore-kw').value = config.ignoreKeywords;
         document.getElementById('tg-as-stop-kw').value = config.stopKeywords;
 
-        // 输入变化时自动保存
         ['tg-as-msg', 'tg-as-interval', 'tg-as-enable-rules', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
             .forEach(id => {
                 document.getElementById(id).addEventListener('change', saveConfig);
                 document.getElementById(id).addEventListener('input', saveConfig);
             });
 
-        // 折叠主面板
         const toggleBtn = document.getElementById('tg-as-toggle-min');
         const bodyDiv = document.getElementById('tg-as-body');
         toggleBtn.addEventListener('click', () => {
@@ -183,7 +181,6 @@
             toggleBtn.textContent = isHidden ? '—' : '+';
         });
 
-        // 展开/收起规则设置
         const settingsBtn = document.getElementById('tg-as-toggle-settings');
         const settingsBox = document.getElementById('tg-as-settings-box');
         settingsBtn.addEventListener('click', () => {
@@ -232,11 +229,9 @@
     }
 
     function extractWaitSeconds(text) {
-        // 优先匹配秒（支持小数，如 1.9 秒）
         const secMatch = text.match(/([\d.]+)\s*(?:秒|s|sec)/i);
         if (secMatch) return parseFloat(secMatch[1]);
 
-        // 其次匹配分钟（如 4 分钟）
         const minMatch = text.match(/([\d.]+)\s*(?:分钟|分|min)/i);
         if (minMatch) return parseFloat(minMatch[1]) * 60;
 
@@ -260,7 +255,6 @@
             const text = (el.innerText || '').trim();
             if (!text) continue;
 
-            // 优先级 1：命中自动停止关键词
             const hitStop = stopList.find(kw => text.includes(kw));
             if (hitStop) {
                 stopSending();
@@ -268,12 +262,10 @@
                 return;
             }
 
-            // 优先级 2：命中无视关键词 -> 直接跳过
             if (ignoreList.some(kw => text.includes(kw))) {
                 continue;
             }
 
-            // 优先级 3：命中智能延迟关键词 -> 提取等待时间 + 缓冲
             if (delayList.some(kw => text.includes(kw))) {
                 const waitSec = extractWaitSeconds(text);
                 if (waitSec !== null && !isNaN(waitSec) && waitSec > 0) {
@@ -402,7 +394,7 @@
         }
     }
 
-    // 6. 一键检查更新逻辑
+    // 6. 一键检查更新逻辑（使用 GM_openInTab 绕过弹窗拦截）
     function isNewerVersion(remote, local) {
         const r = remote.split('.').map(Number);
         const l = local.split('.').map(Number);
@@ -422,6 +414,7 @@
         GM_xmlhttpRequest({
             method: 'GET',
             url: `${SCRIPT_RAW_URL}?t=${Date.now()}`,
+            nocache: true,
             onload: (res) => {
                 if (res.status !== 200) {
                     updateStatus(`检查更新失败 (HTTP ${res.status})`, '#ff6b6b');
@@ -434,8 +427,12 @@
                 }
                 const remoteVer = match[1].trim();
                 if (isNewerVersion(remoteVer, currentVer)) {
-                    updateStatus(`发现新版本 v${remoteVer}，正在拉起更新...`, '#4caf50');
-                    window.open(`${SCRIPT_RAW_URL}?t=${Date.now()}`, '_blank');
+                    updateStatus(`发现新版本 v${remoteVer}，正在打开安装页...`, '#4caf50');
+                    if (typeof GM_openInTab === 'function') {
+                        GM_openInTab(SCRIPT_RAW_URL, { active: true, insert: true });
+                    } else {
+                        window.open(SCRIPT_RAW_URL, '_blank');
+                    }
                 } else {
                     updateStatus(`当前已是最新版本 (v${currentVer})`, '#aaa');
                 }
