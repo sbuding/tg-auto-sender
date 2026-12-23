@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram 定时重复发送消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      2.2.0
-// @description  Liquid Glass 液态玻璃悬浮面板：支持多用户独立配置、定时轮询发送、自定义回复规则、自动点击按钮与一键更新
+// @version      2.3.0
+// @description  Liquid Glass 液态玻璃悬浮面板：支持多用户独立配置、高精度定时发送、自定义回复规则、自动点击按钮与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -30,10 +30,10 @@
             msg: '',
             interval: 5,
             enableRules: true,
-            clickKeywords: '继续验证',
-            delayKeywords: '您发送消息过快',
+            clickKeywords: '',
+            delayKeywords: '',
             delayBuffer: 0.3,
-            ignoreKeywords: '当前验证队列已满',
+            ignoreKeywords: '',
             stopKeywords: ''
         }, overrides);
     }
@@ -50,13 +50,12 @@
     let shadow = null;
     let hostEl = null;
 
-    // 运行时状态（按 targetId 独立维护）
     let isRunning = false;
     let schedulerTimer = null;
     let watchTimer = null;
     let isSwitchingOrBusy = false;
     let currentStateType = 'idle';
-    const runtimeMap = new Map(); // targetId -> { sentCount, nextRunAt, stopped, stateType, statusText, seenMsgIds, clickedMsgIds }
+    const runtimeMap = new Map();
 
     function loadStore() {
         try {
@@ -73,7 +72,6 @@
                 }
                 return parsed;
             }
-            // 兼容迁移 v1 配置
             const oldRaw = localStorage.getItem(OLD_STORAGE_KEY);
             if (oldRaw) {
                 const old = JSON.parse(oldRaw);
@@ -83,11 +81,7 @@
                     msg: old.msg || '',
                     interval: old.interval || 5,
                     enableRules: old.enableRules !== false,
-                    clickKeywords: old.clickKeywords ?? '继续验证',
-                    delayKeywords: old.delayKeywords ?? '您发送消息过快',
-                    delayBuffer: old.delayBuffer ?? 0.3,
-                    ignoreKeywords: old.ignoreKeywords ?? '当前验证队列已满',
-                    stopKeywords: old.stopKeywords || ''
+                    delayBuffer: old.delayBuffer ?? 0.3
                 });
                 return {
                     theme: old.theme || 'light',
@@ -123,7 +117,6 @@
                 nextRunAt: 0,
                 stopped: false,
                 stateType: 'idle',
-                statusText: '就绪',
                 seenMsgIds: new Set(),
                 clickedMsgIds: new Set()
             });
@@ -139,7 +132,6 @@
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    // 获取当前 Telegram 聊天窗口标题与 hash
     function getCurrentChatInfo() {
         const hash = window.location.hash || '';
         const titleEl =
@@ -151,10 +143,9 @@
         if (!name) {
             name = hash ? hash.replace(/^#/, '') : '未命名聊天';
         }
-        return { name: name.slice(0, 18), hash };
+        return { name: name.slice(0, 22), hash };
     }
 
-    // SVG 图标集
     const ICONS = {
         sun: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
         moon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
@@ -162,6 +153,7 @@
         refresh: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>`,
         minimize: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>`,
         plus: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+        trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`,
         play: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l15 8-15 8V4z"/></svg>`,
         stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>`
     };
@@ -180,9 +172,10 @@
             --glass-outer-ring: rgba(15, 23, 42, 0.08);
             --glass-highlight: rgba(255, 255, 255, 0.92);
             --glass-shadow: 0 20px 44px -10px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.06);
-            --surface-bg: rgba(255, 255, 255, 0.54);
-            --surface-hover: rgba(255, 255, 255, 0.8);
+            --surface-bg: rgba(255, 255, 255, 0.56);
+            --surface-hover: rgba(255, 255, 255, 0.82);
             --surface-border: rgba(15, 23, 42, 0.09);
+            --option-bg: #ffffff;
             --text-primary: #0f172a;
             --text-secondary: #475569;
             --text-muted: #64748b;
@@ -207,6 +200,7 @@
             --surface-bg: rgba(255, 255, 255, 0.06);
             --surface-hover: rgba(255, 255, 255, 0.12);
             --surface-border: rgba(255, 255, 255, 0.1);
+            --option-bg: #1e222b;
             --text-primary: #f8fafc;
             --text-secondary: #cbd5e1;
             --text-muted: #94a3b8;
@@ -287,70 +281,47 @@
         .icon-btn:hover { background: var(--surface-hover); border-color: var(--surface-border); color: var(--text-primary); }
         .icon-btn.active { background: var(--accent-glow); color: var(--accent); }
 
-        /* 多用户标签栏 */
-        .targets-bar {
+        /* 用户下拉选择栏 */
+        .target-selector-row {
             display: flex;
             align-items: center;
             gap: 6px;
-            margin-bottom: 10px;
+            margin-bottom: 8px;
         }
-        .targets-list {
-            display: flex;
-            align-items: center;
-            gap: 5px;
+        .target-select {
             flex: 1;
-            overflow-x: auto;
-            padding-bottom: 2px;
-        }
-        .targets-list::-webkit-scrollbar { height: 3px; }
-        .targets-list::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
-
-        .target-tab {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            padding: 4px 8px;
+            min-width: 0;
+            height: 30px;
+            padding: 0 10px;
             border-radius: 10px;
             background: var(--surface-bg);
             border: 1px solid var(--surface-border);
-            color: var(--text-secondary);
-            font-size: 11.5px;
-            font-weight: 500;
-            white-space: nowrap;
-            cursor: pointer;
-            transition: all 0.18s ease;
-            max-width: 120px;
-        }
-        .target-tab:hover { background: var(--surface-hover); color: var(--text-primary); }
-        .target-tab.active {
-            background: var(--accent-glow);
-            border-color: var(--accent);
-            color: var(--accent);
+            color: var(--text-primary);
+            font-family: inherit;
+            font-size: 12.5px;
             font-weight: 600;
+            outline: none;
+            cursor: pointer;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
         }
-        .target-tab.disabled-user { opacity: 0.55; }
-        .target-name {
-            overflow: hidden;
-            text-overflow: ellipsis;
-            max-width: 78px;
+        .target-select:hover { background: var(--surface-hover); }
+        .target-select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+        .target-select option {
+            background: var(--option-bg);
+            color: var(--text-primary);
         }
-        .target-del {
-            font-size: 13px;
-            line-height: 1;
-            opacity: 0.6;
-            padding: 0 2px;
-            border-radius: 4px;
-        }
-        .target-del:hover { opacity: 1; background: rgba(239, 68, 68, 0.18); color: var(--danger); }
 
-        .add-target-btn {
-            width: 26px; height: 26px; border-radius: 9px; flex-shrink: 0;
+        .square-btn {
+            width: 30px; height: 30px; border-radius: 10px; flex-shrink: 0;
             background: var(--surface-bg); border: 1px solid var(--surface-border);
             color: var(--accent); cursor: pointer;
             display: inline-flex; align-items: center; justify-content: center;
             transition: all 0.18s ease;
         }
-        .add-target-btn:hover { background: var(--accent-glow); border-color: var(--accent); }
+        .square-btn:hover { background: var(--accent-glow); border-color: var(--accent); }
+        .square-btn.danger { color: var(--text-muted); }
+        .square-btn.danger:hover { background: var(--danger-glow); border-color: var(--danger); color: var(--danger); }
+        .square-btn:disabled { opacity: 0.35; cursor: not-allowed; pointer-events: none; }
 
         .target-meta {
             display: flex;
@@ -358,11 +329,8 @@
             justify-content: space-between;
             font-size: 11px;
             color: var(--text-muted);
-            margin-bottom: 6px;
+            margin-bottom: 8px;
             padding: 0 2px;
-        }
-        .target-meta-left {
-            display: flex; align-items: center; gap: 6px; overflow: hidden;
         }
         .target-hash {
             font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -371,13 +339,8 @@
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
-            max-width: 145px;
+            max-width: 175px;
         }
-        .link-btn {
-            background: none; border: none; color: var(--accent); font-size: 11px;
-            cursor: pointer; padding: 0; font-family: inherit;
-        }
-        .link-btn:hover { text-decoration: underline; }
 
         .dot {
             width: 7px; height: 7px; border-radius: 50%;
@@ -428,7 +391,7 @@
             display: flex; align-items: center; justify-content: space-between; gap: 6px;
         }
         .bento-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
-        .num-input { width: 52px; padding: 3px 6px; font-size: 12.5px; font-weight: 600; text-align: center; border-radius: 8px; }
+        .num-input { width: 64px; padding: 3px 5px; font-size: 12.5px; font-weight: 600; text-align: center; border-radius: 8px; }
 
         .switch {
             position: relative; width: 34px; height: 19px; border-radius: 999px;
@@ -487,7 +450,15 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-host')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.2.0';
+        // 如果默认项还没绑定，且当前已打开聊天，自动识别名称和 hash
+        if (store.targets.length === 1 && !store.targets[0].hash && window.location.hash) {
+            const info = getCurrentChatInfo();
+            store.targets[0].name = info.name;
+            store.targets[0].hash = info.hash;
+            saveStore();
+        }
+
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.3.0';
 
         hostEl = document.createElement('div');
         hostEl.id = 'tg-auto-sender-host';
@@ -530,17 +501,15 @@
                         </div>
                     </div>
 
-                    <!-- 多用户切换标签栏 -->
-                    <div class="targets-bar">
-                        <div class="targets-list" id="tg-as-targets-list"></div>
-                        <button class="add-target-btn" id="tg-as-add-target" type="button" title="添加当前打开的聊天窗口">${ICONS.plus}</button>
+                    <!-- 下拉选择用户 + 添加当前聊天 + 删除 -->
+                    <div class="target-selector-row">
+                        <select class="target-select" id="tg-as-target-select" title="选择要配置的用户"></select>
+                        <button class="square-btn" id="tg-as-add-target" type="button" title="添加当前打开的聊天窗口">${ICONS.plus}</button>
+                        <button class="square-btn danger" id="tg-as-del-target" type="button" title="删除当前选中的用户">${ICONS.trash}</button>
                     </div>
 
                     <div class="target-meta">
-                        <div class="target-meta-left">
-                            <span class="target-hash" id="tg-as-target-hash">未绑定聊天</span>
-                            <button class="link-btn" id="tg-as-bind-current" type="button" title="将此配置绑定到当前打开的聊天">绑定当前</button>
-                        </div>
+                        <span class="target-hash" id="tg-as-target-hash">跟随当前窗口</span>
                         <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
                             <span>参与发送</span>
                             <button class="switch" id="tg-as-target-enabled" type="button" role="switch" aria-checked="true" style="transform:scale(0.82); transform-origin:right center;">
@@ -554,7 +523,7 @@
                     <div class="bento-row">
                         <div class="bento-card">
                             <span class="bento-label">间隔(秒)</span>
-                            <input class="num-input" id="tg-as-interval" type="number" min="1" step="0.5">
+                            <input class="num-input" id="tg-as-interval" type="number" min="0.1" step="0.01">
                         </div>
                         <div class="bento-card">
                             <span class="bento-label">规则检测</span>
@@ -570,7 +539,7 @@
                                 <span class="tag-blue">自动点击按钮关键词</span>
                                 <span style="font-size:10.5px; color:var(--text-muted); font-weight:400;">每行一个</span>
                             </div>
-                            <textarea class="rule-textarea" id="tg-as-click-kw" rows="2" placeholder="例如：继续验证"></textarea>
+                            <textarea class="rule-textarea" id="tg-as-click-kw" rows="2" placeholder="留空不启用"></textarea>
                         </div>
 
                         <div class="rule-group">
@@ -578,10 +547,10 @@
                                 <span class="tag-amber">智能延迟关键词</span>
                                 <span style="font-size:10.5px; color:var(--text-muted); font-weight:400;">每行一个</span>
                             </div>
-                            <textarea class="rule-textarea" id="tg-as-delay-kw" rows="2" placeholder="例如：您发送消息过快"></textarea>
+                            <textarea class="rule-textarea" id="tg-as-delay-kw" rows="2" placeholder="留空不启用"></textarea>
                             <div class="buffer-row">
                                 <span>触发后额外缓冲 (秒)</span>
-                                <input class="num-input" id="tg-as-delay-buf" type="number" min="0" step="0.1" style="width:52px;">
+                                <input class="num-input" id="tg-as-delay-buf" type="number" min="0" step="0.05" style="width:58px;">
                             </div>
                         </div>
 
@@ -589,14 +558,14 @@
                             <div class="rule-header">
                                 <span class="tag-slate">无视关键词（继续发送）</span>
                             </div>
-                            <textarea class="rule-textarea" id="tg-as-ignore-kw" rows="2" placeholder="例如：当前验证队列已满"></textarea>
+                            <textarea class="rule-textarea" id="tg-as-ignore-kw" rows="2" placeholder="留空不启用"></textarea>
                         </div>
 
                         <div class="rule-group">
                             <div class="rule-header">
-                                <span class="tag-green">自动停止关键词（留空不启用）</span>
+                                <span class="tag-green">自动停止关键词</span>
                             </div>
-                            <textarea class="rule-textarea" id="tg-as-stop-kw" rows="2" placeholder="例如：验证成功"></textarea>
+                            <textarea class="rule-textarea" id="tg-as-stop-kw" rows="2" placeholder="留空不启用"></textarea>
                         </div>
                     </div>
 
@@ -614,12 +583,11 @@
 
         document.body.appendChild(hostEl);
 
-        renderTargetTabs();
+        renderTargetSelect();
         loadActiveTargetToForm();
         applyCollapsedState(!!store.collapsed);
         updateCtaButton(false);
 
-        // 绑定表单输入同步到当前选中用户
         ['tg-as-msg', 'tg-as-interval', 'tg-as-click-kw', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
             .forEach(id => {
                 const el = shadow.getElementById(id);
@@ -627,7 +595,18 @@
                 el.addEventListener('input', syncFormToActiveTarget);
             });
 
-        // 添加当前聊天为新用户
+        // 下拉框切换用户
+        shadow.getElementById('tg-as-target-select').addEventListener('change', (e) => {
+            store.activeTargetId = e.target.value;
+            saveStore();
+            loadActiveTargetToForm();
+            const t = getActiveTarget();
+            if (!isRunning && t.hash && window.location.hash !== t.hash) {
+                window.location.hash = t.hash;
+            }
+        });
+
+        // 添加当前打开的聊天窗口
         shadow.getElementById('tg-as-add-target').addEventListener('click', () => {
             const info = getCurrentChatInfo();
             if (!info.hash) {
@@ -637,60 +616,58 @@
             const existing = store.targets.find(t => t.hash === info.hash);
             if (existing) {
                 store.activeTargetId = existing.id;
-                renderTargetTabs();
+                renderTargetSelect();
                 loadActiveTargetToForm();
                 updateGlobalStatus(`「${existing.name}」已在列表中，已切换`, currentStateType);
                 return;
             }
-            const cur = getActiveTarget();
+            // 如果列表里只有一个未绑定的空占位项，直接将其绑定为当前聊天
+            if (store.targets.length === 1 && !store.targets[0].hash) {
+                store.targets[0].name = info.name;
+                store.targets[0].hash = info.hash;
+                saveStore();
+                renderTargetSelect();
+                loadActiveTargetToForm();
+                updateGlobalStatus(`已添加「${info.name}」`, currentStateType);
+                return;
+            }
             const newTarget = createDefaultTarget({
                 name: info.name,
-                hash: info.hash,
-                msg: cur ? cur.msg : '',
-                interval: cur ? cur.interval : 5,
-                clickKeywords: cur ? cur.clickKeywords : '继续验证',
-                delayKeywords: cur ? cur.delayKeywords : '您发送消息过快',
-                delayBuffer: cur ? cur.delayBuffer : 0.3,
-                ignoreKeywords: cur ? cur.ignoreKeywords : '当前验证队列已满',
-                stopKeywords: cur ? cur.stopKeywords : ''
+                hash: info.hash
             });
             store.targets.push(newTarget);
             store.activeTargetId = newTarget.id;
             saveStore();
-            renderTargetTabs();
+            renderTargetSelect();
             loadActiveTargetToForm();
             updateCtaButton(isRunning);
             updateGlobalStatus(`已添加「${newTarget.name}」`, currentStateType);
         });
 
-        // 将当前选中标签绑定到当前打开的聊天
-        shadow.getElementById('tg-as-bind-current').addEventListener('click', () => {
-            const info = getCurrentChatInfo();
-            if (!info.hash) {
-                updateGlobalStatus('请先打开一个聊天窗口', 'error');
-                return;
-            }
-            const t = getActiveTarget();
-            t.name = info.name;
-            t.hash = info.hash;
+        // 删除当前选中的用户
+        shadow.getElementById('tg-as-del-target').addEventListener('click', () => {
+            if (store.targets.length <= 1) return;
+            const cur = getActiveTarget();
+            store.targets = store.targets.filter(t => t.id !== cur.id);
+            runtimeMap.delete(cur.id);
+            store.activeTargetId = store.targets[0].id;
             saveStore();
-            renderTargetTabs();
+            renderTargetSelect();
             loadActiveTargetToForm();
-            updateGlobalStatus(`已绑定到「${t.name}」`, currentStateType);
+            updateCtaButton(isRunning);
+            updateGlobalStatus(`已删除「${cur.name}」`, currentStateType);
         });
 
-        // 当前用户是否参与群发
         const enabledSwitch = shadow.getElementById('tg-as-target-enabled');
         enabledSwitch.addEventListener('click', () => {
             const t = getActiveTarget();
             t.enabled = !t.enabled;
             enabledSwitch.setAttribute('aria-checked', t.enabled ? 'true' : 'false');
             saveStore();
-            renderTargetTabs();
+            renderTargetSelect();
             updateCtaButton(isRunning);
         });
 
-        // 规则检测开关
         const ruleSwitch = shadow.getElementById('tg-as-enable-rules');
         ruleSwitch.addEventListener('click', () => {
             const t = getActiveTarget();
@@ -699,7 +676,6 @@
             saveStore();
         });
 
-        // 主题切换
         const themeBtn = shadow.getElementById('tg-as-theme-btn');
         const rootEl = shadow.getElementById('tg-as-root');
         themeBtn.addEventListener('click', () => {
@@ -709,7 +685,6 @@
             saveStore();
         });
 
-        // 规则抽屉
         const rulesBtn = shadow.getElementById('tg-as-rules-btn');
         const rulesDrawer = shadow.getElementById('tg-as-rules-drawer');
         rulesBtn.addEventListener('click', () => {
@@ -717,17 +692,14 @@
             rulesBtn.classList.toggle('active', isOpen);
         });
 
-        // 折叠为灵动胶囊
         shadow.getElementById('tg-as-min-btn').addEventListener('click', () => {
             store.collapsed = true;
             applyCollapsedState(true);
             saveStore();
         });
 
-        // 检查更新
         shadow.getElementById('tg-as-update-btn').addEventListener('click', checkUpdate);
 
-        // 开始 / 停止
         shadow.getElementById('tg-as-cta').addEventListener('click', () => {
             if (isRunning) stopAll();
             else startAll();
@@ -737,63 +709,29 @@
         setupDrag(shadow.getElementById('tg-as-pill'), true);
     }
 
-    function renderTargetTabs() {
+    function renderTargetSelect() {
         if (!shadow) return;
-        const listEl = shadow.getElementById('tg-as-targets-list');
-        listEl.innerHTML = '';
+        const selectEl = shadow.getElementById('tg-as-target-select');
+        const delBtn = shadow.getElementById('tg-as-del-target');
+        selectEl.innerHTML = '';
 
         store.targets.forEach(t => {
-            const rt = getRuntime(t.id);
-            const tab = document.createElement('div');
-            tab.className = 'target-tab' +
-                (t.id === store.activeTargetId ? ' active' : '') +
-                (!t.enabled ? ' disabled-user' : '');
-            tab.title = `${t.name} (${t.hash || '当前窗口'})`;
-
-            const dotClass = isRunning && t.enabled && !rt.stopped ? (rt.stateType || 'running') : (rt.stopped ? 'idle' : 'idle');
-            tab.innerHTML = `
-                <span class="dot ${dotClass}"></span>
-                <span class="target-name">${escapeHtml(t.name)}</span>
-                ${store.targets.length > 1 ? '<span class="target-del" title="删除此用户">×</span>' : ''}
-            `;
-
-            tab.addEventListener('click', (e) => {
-                if (e.target.classList.contains('target-del')) {
-                    e.stopPropagation();
-                    deleteTarget(t.id);
-                    return;
-                }
-                store.activeTargetId = t.id;
-                saveStore();
-                renderTargetTabs();
-                loadActiveTargetToForm();
-                if (!isRunning && t.hash && window.location.hash !== t.hash) {
-                    window.location.hash = t.hash;
-                }
-            });
-
-            listEl.appendChild(tab);
+            const opt = document.createElement('option');
+            opt.value = t.id;
+            const prefix = t.enabled ? '● ' : '○ ';
+            opt.textContent = `${prefix}${t.name}`;
+            if (t.id === store.activeTargetId) opt.selected = true;
+            selectEl.appendChild(opt);
         });
-    }
 
-    function deleteTarget(id) {
-        if (store.targets.length <= 1) return;
-        store.targets = store.targets.filter(t => t.id !== id);
-        runtimeMap.delete(id);
-        if (store.activeTargetId === id) {
-            store.activeTargetId = store.targets[0].id;
-        }
-        saveStore();
-        renderTargetTabs();
-        loadActiveTargetToForm();
-        updateCtaButton(isRunning);
+        delBtn.disabled = store.targets.length <= 1;
     }
 
     function loadActiveTargetToForm() {
         if (!shadow) return;
         const t = getActiveTarget();
         shadow.getElementById('tg-as-msg').value = t.msg || '';
-        shadow.getElementById('tg-as-interval').value = t.interval || 5;
+        shadow.getElementById('tg-as-interval').value = t.interval ?? 5;
         shadow.getElementById('tg-as-click-kw').value = t.clickKeywords || '';
         shadow.getElementById('tg-as-delay-kw').value = t.delayKeywords || '';
         shadow.getElementById('tg-as-delay-buf').value = t.delayBuffer ?? 0.3;
@@ -808,7 +746,8 @@
         if (!shadow) return;
         const t = getActiveTarget();
         t.msg = shadow.getElementById('tg-as-msg').value;
-        t.interval = parseFloat(shadow.getElementById('tg-as-interval').value) || 5;
+        const parsedInterval = parseFloat(shadow.getElementById('tg-as-interval').value);
+        t.interval = (!isNaN(parsedInterval) && parsedInterval > 0) ? parsedInterval : 5;
         t.clickKeywords = shadow.getElementById('tg-as-click-kw').value;
         t.delayKeywords = shadow.getElementById('tg-as-delay-kw').value;
         const buf = parseFloat(shadow.getElementById('tg-as-delay-buf').value);
@@ -816,10 +755,6 @@
         t.ignoreKeywords = shadow.getElementById('tg-as-ignore-kw').value;
         t.stopKeywords = shadow.getElementById('tg-as-stop-kw').value;
         saveStore();
-    }
-
-    function escapeHtml(str) {
-        return String(str).replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
     }
 
     function applyCollapsedState(collapsed) {
@@ -910,7 +845,6 @@
     async function switchToTargetChat(target) {
         if (!target.hash || window.location.hash === target.hash) return true;
         window.location.hash = target.hash;
-        // 等待聊天窗口切换并渲染出输入框
         for (let i = 0; i < 15; i++) {
             await sleep(120);
             if (window.location.hash === target.hash && getInputBox()) {
@@ -929,7 +863,7 @@
         return null;
     }
 
-    // 3. 针对指定用户检查当前窗口的新回复
+    // 3. 回复规则检测
     function checkRepliesForTarget(target) {
         if (!isRunning || !target.enableRules) return;
         if (target.hash && window.location.hash !== target.hash) return;
@@ -948,7 +882,6 @@
             const id = getBubbleId(el);
             if (!id) continue;
 
-            // 自动点击选项按钮
             if (clickList.length && !rt.clickedMsgIds.has(id)) {
                 const buttons = el.querySelectorAll('.reply-markup-button, .InlineButtons button, .reply-markup button');
                 for (const btn of buttons) {
@@ -971,31 +904,26 @@
             const text = (el.innerText || '').trim();
             if (!text) continue;
 
-            // 命中停止词 -> 仅停止当前用户
             const hitStop = stopList.find(kw => text.includes(kw));
             if (hitStop) {
                 rt.stopped = true;
                 rt.stateType = 'idle';
-                renderTargetTabs();
                 updateGlobalStatus(`[${target.name}] 命中停止词「${hitStop}」，已停止该用户`, 'idle');
                 checkIfAllStopped();
                 return;
             }
 
-            // 命中无视词
             if (ignoreList.some(kw => text.includes(kw))) {
                 continue;
             }
 
-            // 命中延迟词
             if (delayList.some(kw => text.includes(kw))) {
                 const waitSec = extractWaitSeconds(text);
                 if (waitSec !== null && !isNaN(waitSec) && waitSec > 0) {
                     const totalSec = waitSec + (target.delayBuffer || 0);
                     rt.nextRunAt = Date.now() + Math.ceil(totalSec * 1000);
                     rt.stateType = 'waiting';
-                    renderTargetTabs();
-                    updateGlobalStatus(`[${target.name}] 限流延迟 ${totalSec.toFixed(1)}s 后继续`, 'waiting');
+                    updateGlobalStatus(`[${target.name}] 限流延迟 ${totalSec.toFixed(2)}s 后继续`, 'waiting');
                 }
             }
         }
@@ -1018,12 +946,12 @@
                     key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
                 }));
             }
-        }, 150);
+        }, 120);
 
         return true;
     }
 
-    // 4. 多用户调度引擎
+    // 4. 高精度多用户调度引擎
     function getEnabledTargets() {
         return store.targets.filter(t => t.enabled && (t.msg || '').trim());
     }
@@ -1058,7 +986,6 @@
             const rt = getRuntime(dueTarget.id);
             const isMulti = enabledList.length > 1;
 
-            // 切换到目标聊天
             const ok = await switchToTargetChat(dueTarget);
             if (!isRunning) return;
             if (!ok) {
@@ -1067,23 +994,19 @@
                 return;
             }
 
-            // 首次进入该聊天时记录已有历史消息，防止误点旧按钮
             if (rt.sentCount === 0 && rt.seenMsgIds.size === 0) {
                 markCurrentChatSeenFor(dueTarget);
             }
 
-            // 发送前先检查一次最新回复
             checkRepliesForTarget(dueTarget);
             if (rt.stopped || Date.now() < rt.nextRunAt) return;
 
-            // 执行发送
             const sent = sendMessageToActiveDOM(dueTarget.msg.trim());
             if (sent) {
                 rt.sentCount++;
                 rt.stateType = 'running';
-                const intervalMs = Math.max(1000, Math.round((dueTarget.interval || 5) * 1000));
+                const intervalMs = Math.max(100, Math.round((dueTarget.interval || 5) * 1000));
                 rt.nextRunAt = Date.now() + intervalMs;
-                renderTargetTabs();
                 updateGlobalStatus(
                     isMulti
                         ? `[${dueTarget.name}] 已发 ${rt.sentCount} 次 · 总计 ${getTotalSentCount()} 次`
@@ -1091,7 +1014,6 @@
                     'running'
                 );
 
-                // 多用户模式下发送后稍作停留，捕捉机器人即时回复（如限流提示或“继续验证”按钮）
                 if (isMulti) {
                     for (let i = 0; i < 4; i++) {
                         await sleep(350);
@@ -1113,7 +1035,6 @@
             return;
         }
 
-        // 重置运行时状态
         runtimeMap.clear();
         enabledList.forEach(t => {
             const rt = getRuntime(t.id);
@@ -1128,19 +1049,17 @@
         isRunning = true;
         isSwitchingOrBusy = false;
         updateCtaButton(true);
-        renderTargetTabs();
 
         if (schedulerTimer) clearInterval(schedulerTimer);
-        schedulerTimer = setInterval(schedulerTick, 400);
+        schedulerTimer = setInterval(schedulerTick, 100);
 
         if (watchTimer) clearInterval(watchTimer);
         watchTimer = setInterval(() => {
             if (!isRunning || isSwitchingOrBusy) return;
-            // 实时监听当前打开窗口对应的用户回复
             const currentHash = window.location.hash;
             const matched = getEnabledTargets().find(t => !t.hash || t.hash === currentHash);
             if (matched) checkRepliesForTarget(matched);
-        }, 300);
+        }, 250);
 
         schedulerTick();
     }
@@ -1151,7 +1070,6 @@
         if (schedulerTimer) { clearInterval(schedulerTimer); schedulerTimer = null; }
         if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
         updateCtaButton(false);
-        renderTargetTabs();
         updateGlobalStatus(customMsg || `已停止 · 总计发送 ${getTotalSentCount()} 次`, 'idle');
     }
 
