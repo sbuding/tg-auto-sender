@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      2.5.0
-// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、随机抖动、暂停续发、多步按钮链、正则/条件回复、运行日志、每日签到验证与一键更新
+// @version      2.6.0
+// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、随机抖动、暂停续发、表情一致自动验证、多步按钮链、正则/条件回复、运行日志、每日签到与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -27,6 +27,8 @@
     const LEGACY_LOCAL_KEY = 'tg_auto_sender_config_v3';
     const MAX_LOGS = 120;
 
+    const EMOJI_TOKEN_RE = /(?:\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
+
     function createDefaultTarget(overrides = {}) {
         return Object.assign({
             id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
@@ -41,6 +43,7 @@
             enableRules: true,
             useRegex: false,
             caseSensitive: false,
+            emojiVerifyKeywords: '',
             clickKeywords: '',
             delayKeywords: '',
             delayBuffer: 0.3,
@@ -90,7 +93,7 @@
         let worker = null;
         let useFallback = false;
         let seq = 0;
-        const activeHandles = new Map(); // id -> { cb, ms, nativeId }
+        const activeHandles = new Map();
 
         function ensureWorker() {
             if (worker || useFallback) return;
@@ -122,9 +125,7 @@
                     useFallback = true;
                     worker = null;
                     activeHandles.forEach((h) => {
-                        if (!h.nativeId) {
-                            h.nativeId = window.setInterval(h.cb, h.ms);
-                        }
+                        if (!h.nativeId) h.nativeId = window.setInterval(h.cb, h.ms);
                     });
                 };
             } catch (e) {
@@ -159,7 +160,6 @@
         };
     })();
 
-    // GM 存储兼容封装
     function storageRead() {
         try {
             if (typeof GM_getValue === 'function') {
@@ -171,7 +171,6 @@
             const raw = localStorage.getItem(STORAGE_KEY);
             if (raw) return JSON.parse(raw);
         } catch (e) {}
-        // 仅在升级时迁移旧版 v3 用户自行保存过的数据；全新安装保持空白
         try {
             const legacyRaw = localStorage.getItem(LEGACY_LOCAL_KEY);
             if (legacyRaw) return JSON.parse(legacyRaw);
@@ -217,7 +216,6 @@
     let shadow = null;
     let hostEl = null;
 
-    // 运行状态
     let isRunning = false;
     let isPaused = false;
     let pausedAt = 0;
@@ -238,8 +236,6 @@
 
     let currentStateType = 'idle';
     let transientStatusUntil = 0;
-    let hasUpdateAvailable = false;
-    let latestRemoteVersion = '';
 
     const runtimeMap = new Map();
     const logs = [];
@@ -286,9 +282,9 @@
                 isCooldown: false,
                 stopped: false,
                 stateType: 'idle',
-                msgStateMap: new Map(), // bubbleId -> { textOnly, buttonsSig, firedDelaySig, firedStopSig, firedReplies: Set }
+                msgStateMap: new Map(),
                 clickedKeys: new Set(),
-                chainProgress: new Map() // line -> { stepIdx, lastStepAt }
+                chainProgress: new Map()
             });
         }
         return runtimeMap.get(targetId);
@@ -316,21 +312,39 @@
         return res;
     }
 
-    function matchKeyword(text, pattern, useRegex, caseSensitive) {
-        if (!pattern) return false;
+    function findMatchRange(text, pattern, useRegex, caseSensitive) {
+        if (!pattern) return null;
         if (useRegex) {
             try {
                 const re = new RegExp(pattern, caseSensitive ? '' : 'i');
-                return re.test(text);
+                const m = re.exec(text);
+                return m ? { start: m.index, end: m.index + m[0].length } : null;
             } catch (e) {
                 if (!badRegexLogged.has(pattern)) {
                     badRegexLogged.add(pattern);
                     addLog(`正则语法错误: ${pattern}`, 'error');
                 }
-                return false;
+                return null;
             }
         }
-        return caseSensitive ? text.includes(pattern) : text.toLowerCase().includes(pattern.toLowerCase());
+        const hay = caseSensitive ? text : text.toLowerCase();
+        const needle = caseSensitive ? pattern : pattern.toLowerCase();
+        const idx = hay.indexOf(needle);
+        return idx !== -1 ? { start: idx, end: idx + needle.length } : null;
+    }
+
+    function matchKeyword(text, pattern, useRegex, caseSensitive) {
+        return findMatchRange(text, pattern, useRegex, caseSensitive) !== null;
+    }
+
+    function normalizeEmoji(str) {
+        return (str || '').replace(/\uFE0F/g, '').trim();
+    }
+
+    function extractEmojis(str) {
+        if (!str) return [];
+        const matches = str.match(EMOJI_TOKEN_RE);
+        return matches ? matches.map(normalizeEmoji).filter(Boolean) : [];
     }
 
     function sleep(ms) {
@@ -372,7 +386,6 @@
         return `${(ms / 1000).toFixed(1)}s`;
     }
 
-    // 图标集
     const ICONS = {
         sun: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
         moon: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
@@ -419,6 +432,7 @@
             --success: #10b981;
             --warning: #f59e0b;
             --purple: #8b5cf6;
+            --cyan: #0891b2;
             --scroll-thumb: rgba(15, 23, 42, 0.18);
             --pill-bg: rgba(255, 255, 255, 0.84);
             color: var(--text-primary);
@@ -445,6 +459,7 @@
             --success: #34d399;
             --warning: #fbbf24;
             --purple: #a78bfa;
+            --cyan: #22d3ee;
             --scroll-thumb: rgba(255, 255, 255, 0.2);
             --pill-bg: rgba(18, 20, 26, 0.86);
         }
@@ -626,7 +641,6 @@
         }
 
         .bento-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 8px; }
-        .bento-row.three { grid-template-columns: 1fr 1fr 1fr; }
         .bento-card {
             background: var(--surface-bg); border: 1px solid var(--surface-border);
             border-radius: 12px; padding: 6px 8px;
@@ -653,7 +667,7 @@
         .drawer {
             display: none; background: var(--surface-bg); border: 1px solid var(--surface-border);
             border-radius: 13px; padding: 9px; margin-bottom: 8px;
-            max-height: 250px; overflow-y: auto;
+            max-height: 260px; overflow-y: auto;
         }
         .drawer.open { display: block; }
         .drawer-title {
@@ -675,6 +689,7 @@
         .rule-group { margin-bottom: 8px; }
         .rule-group:last-child { margin-bottom: 0; }
         .rule-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 3px; font-size: 11px; font-weight: 600; }
+        .tag-cyan { color: var(--cyan); }
         .tag-blue { color: var(--accent); }
         .tag-amber { color: var(--warning); }
         .tag-slate { color: var(--text-secondary); }
@@ -693,7 +708,6 @@
             border-radius: 12px;
         }
 
-        /* 签到 */
         .checkin-add-btn {
             width: 100%; height: 30px; border-radius: 10px; background: var(--surface-bg);
             border: 1px dashed var(--accent); color: var(--accent);
@@ -720,7 +734,6 @@
             overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
 
-        /* 日志 */
         .log-list {
             max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
             font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.38;
@@ -732,14 +745,12 @@
         .log-item.error { color: var(--danger); }
         .log-time { opacity: 0.65; margin-right: 4px; }
 
-        /* 设置项 */
         .setting-row {
             display: flex; align-items: center; justify-content: space-between;
             font-size: 11.5px; color: var(--text-secondary); padding: 4px 0;
         }
         .setting-hint { font-size: 10.5px; color: var(--text-muted); line-height: 1.4; margin-top: 4px; }
 
-        /* 底部 CTA */
         .cta-row { display: flex; gap: 6px; }
         .cta-btn {
             flex: 1; height: 36px; border: none; border-radius: 12px;
@@ -776,11 +787,10 @@
         .status-text { flex: 1; word-break: break-word; }
     `;
 
-    // 创建 UI
     function createUI() {
         if (document.getElementById('tg-auto-sender-host')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.5.0';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.6.0';
 
         hostEl = document.createElement('div');
         hostEl.id = 'tg-auto-sender-host';
@@ -824,7 +834,6 @@
                         </div>
                     </div>
 
-                    <!-- 全局设置与导入导出抽屉 -->
                     <div class="drawer" id="tg-as-settings-drawer">
                         <div class="drawer-title">
                             <span>全局设置与备份</span>
@@ -846,7 +855,6 @@
                         <div class="setting-hint">快捷键：<b>Alt+S</b> 开始/停止，<b>Alt+P</b> 暂停/继续。数据已存入油猴跨端存储。</div>
                     </div>
 
-                    <!-- 运行日志抽屉 -->
                     <div class="drawer" id="tg-as-log-drawer">
                         <div class="drawer-title">
                             <span>运行日志</span>
@@ -935,6 +943,13 @@
                                     <button class="mini-btn" id="tg-as-opt-regex" type="button">正则匹配</button>
                                     <button class="mini-btn" id="tg-as-opt-case" type="button">区分大小写</button>
                                     <button class="mini-btn" id="tg-as-copy-all-rules" type="button" title="将当前对象规则复制给列表中的其他所有对象">复制到全部</button>
+                                </div>
+
+                                <div class="rule-group">
+                                    <div class="rule-header">
+                                        <span class="tag-cyan">表情/图标验证触发词（自动点一致表情）</span>
+                                    </div>
+                                    <textarea class="rule-textarea" id="tg-as-emoji-kw" rows="2" placeholder="留空不启用，如：一致的图标以继续"></textarea>
                                 </div>
 
                                 <div class="rule-group">
@@ -1036,12 +1051,10 @@
         attachChatObserver();
         startCheckinMonitor();
 
-        // 启动后静默检查一次更新
         setTimeout(() => checkUpdate(true), 2500);
     }
 
     function bindEvents() {
-        // 顶部工具按钮
         const themeBtn = shadow.getElementById('tg-as-theme-btn');
         const rootEl = shadow.getElementById('tg-as-root');
         themeBtn.addEventListener('click', () => {
@@ -1110,11 +1123,9 @@
             saveStore();
         });
 
-        // 模式切换
         shadow.getElementById('tg-as-tab-sender').addEventListener('click', () => applyActiveTab('sender'));
         shadow.getElementById('tg-as-tab-checkin').addEventListener('click', () => applyActiveTab('checkin'));
 
-        // 发送对象管理
         shadow.getElementById('tg-as-target-select').addEventListener('change', (e) => {
             if (!e.target.value) return;
             store.activeTargetId = e.target.value;
@@ -1180,11 +1191,10 @@
             }
         });
 
-        // 表单字段同步
         [
             'tg-as-msg', 'tg-as-interval', 'tg-as-jitter', 'tg-as-max-count', 'tg-as-max-dur',
-            'tg-as-click-kw', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw',
-            'tg-as-auto-reply', 'tg-as-stop-kw'
+            'tg-as-emoji-kw', 'tg-as-click-kw', 'tg-as-delay-kw', 'tg-as-delay-buf',
+            'tg-as-ignore-kw', 'tg-as-auto-reply', 'tg-as-stop-kw'
         ].forEach(id => {
             const el = shadow.getElementById(id);
             el.addEventListener('change', syncFormToActiveTarget);
@@ -1241,6 +1251,7 @@
             syncFormToActiveTarget();
             store.targets.forEach(t => {
                 if (t.id === src.id) return;
+                t.emojiVerifyKeywords = src.emojiVerifyKeywords;
                 t.clickKeywords = src.clickKeywords;
                 t.delayKeywords = src.delayKeywords;
                 t.delayBuffer = src.delayBuffer;
@@ -1255,7 +1266,6 @@
             updateGlobalStatus('规则已复制到全部对象', currentStateType, true);
         });
 
-        // 预设模板
         shadow.getElementById('tg-as-preset-save').addEventListener('click', () => {
             const src = getActiveTarget();
             if (!src) return;
@@ -1266,6 +1276,7 @@
                 id: 'p_' + Date.now(),
                 name: name.trim().slice(0, 20),
                 rules: {
+                    emojiVerifyKeywords: src.emojiVerifyKeywords,
                     clickKeywords: src.clickKeywords,
                     delayKeywords: src.delayKeywords,
                     delayBuffer: src.delayBuffer,
@@ -1301,7 +1312,6 @@
             renderPresetSelect();
         });
 
-        // 启动 / 暂停 / 停止
         shadow.getElementById('tg-as-cta').addEventListener('click', () => {
             if (isRunning) stopAll();
             else startAll();
@@ -1309,7 +1319,6 @@
 
         shadow.getElementById('tg-as-pause').addEventListener('click', togglePause);
 
-        // 每日签到事件
         const checkinSwitch = shadow.getElementById('tg-as-checkin-enabled');
         checkinSwitch.addEventListener('click', () => {
             store.checkin.enabled = !store.checkin.enabled;
@@ -1346,17 +1355,14 @@
 
         shadow.getElementById('tg-as-checkin-run').addEventListener('click', () => runCheckinBatch(true));
 
-        // 拖拽
         setupDrag(shadow.getElementById('tg-as-drag-handle'), false);
         setupDrag(shadow.getElementById('tg-as-pill'), true);
 
-        // 路由切换监听（更新非当前窗口提示 + 重绑 Observer）
         window.addEventListener('hashchange', () => {
             updateMismatchBadge();
             setTimeout(attachChatObserver, 350);
         });
 
-        // 全局快捷键 Alt+S / Alt+P
         window.addEventListener('keydown', (e) => {
             if (!e.altKey || e.ctrlKey || e.metaKey) return;
             if (e.code === 'KeyS') {
@@ -1581,6 +1587,7 @@
         shadow.getElementById('tg-as-jitter').value = t.jitter ?? 0;
         shadow.getElementById('tg-as-max-count').value = t.maxCount ?? 0;
         shadow.getElementById('tg-as-max-dur').value = t.maxDurationMin ?? 0;
+        shadow.getElementById('tg-as-emoji-kw').value = t.emojiVerifyKeywords || '';
         shadow.getElementById('tg-as-click-kw').value = t.clickKeywords || '';
         shadow.getElementById('tg-as-delay-kw').value = t.delayKeywords || '';
         shadow.getElementById('tg-as-delay-buf').value = t.delayBuffer ?? 0.3;
@@ -1608,6 +1615,7 @@
         t.maxCount = (!isNaN(mc) && mc >= 0) ? mc : 0;
         const md = parseFloat(shadow.getElementById('tg-as-max-dur').value);
         t.maxDurationMin = (!isNaN(md) && md >= 0) ? md : 0;
+        t.emojiVerifyKeywords = shadow.getElementById('tg-as-emoji-kw').value;
         t.clickKeywords = shadow.getElementById('tg-as-click-kw').value;
         t.delayKeywords = shadow.getElementById('tg-as-delay-kw').value;
         const buf = parseFloat(shadow.getElementById('tg-as-delay-buf').value);
@@ -1619,7 +1627,6 @@
         updateCtaButtons();
     }
 
-    // 导入 / 导出 JSON
     function exportConfig() {
         const payload = JSON.stringify(store, null, 2);
         const blob = new Blob([payload], { type: 'application/json' });
@@ -1715,7 +1722,7 @@
         });
     }
 
-    // Telegram DOM 工具
+    // Telegram DOM 工具（兼容 <img> 表情与原生表情）
     function getInputBox() {
         return document.querySelector('.input-message-input[contenteditable="true"]') ||
                document.querySelector('#editable-message-text');
@@ -1749,16 +1756,66 @@
         return Array.from(el.querySelectorAll('.reply-markup-button, .InlineButtons button, .reply-markup button'));
     }
 
+    function extractNodeTextWithEmojis(root, skipNonBody = false) {
+        if (!root) return '';
+        const SKIP_SELECTOR = '.reply-markup, .InlineButtons, .time, .MessageMeta, .reactions-container, reactions-element, .Reactions';
+        let out = '';
+        function walk(node) {
+            if (node.nodeType === Node.TEXT_NODE) {
+                out += node.nodeValue || '';
+                return;
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+            if (skipNonBody && node.matches && node.matches(SKIP_SELECTOR)) return;
+            const tag = node.tagName;
+            if (tag === 'IMG') {
+                const alt = node.getAttribute('alt') || node.getAttribute('data-emoji') || '';
+                if (alt) out += alt;
+                return;
+            }
+            if (tag === 'BR') {
+                out += '\n';
+                return;
+            }
+            if (!node.childNodes.length) {
+                const dataEmoji = node.getAttribute('data-emoji') || node.getAttribute('alt');
+                if (dataEmoji) {
+                    out += dataEmoji;
+                    return;
+                }
+            }
+            const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI';
+            if (isBlock && out && !out.endsWith('\n')) out += '\n';
+            for (const child of node.childNodes) walk(child);
+            if (isBlock && out && !out.endsWith('\n')) out += '\n';
+        }
+        walk(root);
+        return out.trim();
+    }
+
+    function extractCustomEmojiDocIds(root, skipNonBody = false) {
+        if (!root) return [];
+        const SKIP_SELECTOR = '.reply-markup, .InlineButtons, .reactions-container, reactions-element, .Reactions';
+        const nodes = root.querySelectorAll('[data-doc-id], [data-document-id]');
+        const ids = [];
+        for (const n of nodes) {
+            if (skipNonBody && n.closest && n.closest(SKIP_SELECTOR)) continue;
+            const id = n.getAttribute('data-doc-id') || n.getAttribute('data-document-id');
+            if (id) ids.push(id);
+        }
+        return ids;
+    }
+
     function getBubbleSnapshot(el) {
         const buttons = getBubbleButtons(el);
-        const btnTexts = buttons.map(b => (b.innerText || b.textContent || '').trim());
+        const btnTexts = buttons.map(b => extractNodeTextWithEmojis(b, false));
+        const btnDocIds = buttons.map(b => extractCustomEmojiDocIds(b, false));
         const buttonsSig = btnTexts.join('||');
-        const fullText = (el.innerText || '').trim();
-        let textOnly = fullText;
-        for (const bt of btnTexts) {
-            if (bt) textOnly = textOnly.replace(bt, '');
-        }
-        return { textOnly: textOnly.trim(), fullText, buttons, buttonsSig };
+        const msgBodyEl = el.querySelector('.message, .text-content');
+        const textOnly = extractNodeTextWithEmojis(msgBodyEl || el, true);
+        const bodyDocIds = extractCustomEmojiDocIds(msgBodyEl || el, true);
+        const fullText = [textOnly, buttonsSig].filter(Boolean).join('\n');
+        return { textOnly, fullText, buttons, btnTexts, btnDocIds, bodyDocIds, buttonsSig };
     }
 
     function markCurrentChatSeenFor(target) {
@@ -1790,7 +1847,6 @@
         return !!getInputBox();
     }
 
-    // 精确提取等待秒数（锚定等待提示词，支持 X分Y秒，避免误抓无关耗时）
     function extractWaitSeconds(text) {
         const parseCompound = (expr) => {
             let total = 0;
@@ -1810,14 +1866,12 @@
             }
         }
 
-        // 兜底：排除“耗时/用时/elapsed”后的数字
         const cleaned = text.replace(/(?:耗时|用时|duration|elapsed)\D{0,6}(?:\d+(?:\.\d+)?\s*(?:分钟?|分|m|秒|s)\s*)+/gi, ' ');
         const compoundMatch = cleaned.match(/(\d+(?:\.\d+)?\s*(?:分钟?|分|mins?|minutes?|m\b)\s*(?:\d+(?:\.\d+)?\s*(?:秒钟?|秒|secs?|seconds?|s\b))?|\d+(?:\.\d+)?\s*(?:秒钟?|秒|secs?|seconds?|s\b))/i);
         if (compoundMatch) return parseCompound(compoundMatch[1]);
         return null;
     }
 
-    // 异步序列化安全发送（支持多行 + 草稿保护）
     async function sendMessageToActiveDOM(text, ignoreDraft = false) {
         const inputBox = getInputBox();
         if (!inputBox) return { ok: false, reason: 'no_input' };
@@ -1875,7 +1929,88 @@
         }
     }
 
-    // 每日签到引擎（支持单签测试 + 多步按钮链 + 准确状态判定 + 回复摘要）
+    // 表情/图标一致验证匹配
+    function tryAutoEmojiVerify(snap, target, rt, bubbleId, emojiKwLines, useRegex, caseSens) {
+        if (!emojiKwLines.length || !snap.buttons.length || !snap.textOnly) return false;
+
+        const dedupKey = `${bubbleId}::emoji::${snap.buttonsSig}`;
+        if (rt.clickedKeys.has(dedupKey)) return false;
+
+        let matchRange = null;
+        for (const kw of emojiKwLines) {
+            const r = findMatchRange(snap.textOnly, kw, useRegex, caseSens);
+            if (r) {
+                matchRange = r;
+                break;
+            }
+        }
+        if (!matchRange) return false;
+
+        const btnInfos = snap.buttons.map((btn, idx) => {
+            const rawText = snap.btnTexts[idx] || '';
+            const emojis = extractEmojis(rawText);
+            const rest = rawText.replace(EMOJI_TOKEN_RE, '').trim();
+            return {
+                btn,
+                rawText,
+                emojis,
+                docIds: snap.btnDocIds[idx] || [],
+                pureEmoji: emojis.length > 0 && !rest
+            };
+        });
+
+        const pickBtnByEmoji = (emojiList) => {
+            for (const em of emojiList) {
+                const pureHit = btnInfos.find(b => b.pureEmoji && b.emojis.includes(em));
+                if (pureHit) return { btn: pureHit.btn, label: em };
+                const anyHit = btnInfos.find(b => b.emojis.includes(em));
+                if (anyHit) return { btn: anyHit.btn, label: em };
+            }
+            return null;
+        };
+
+        // 1. 优先取触发词之后出现的表情
+        const afterText = snap.textOnly.slice(matchRange.end);
+        let picked = pickBtnByEmoji(extractEmojis(afterText));
+
+        // 2. 若触发词后没有匹配，回退到触发词之前离触发词最近的表情
+        if (!picked) {
+            const beforeText = snap.textOnly.slice(0, matchRange.start);
+            picked = pickBtnByEmoji(extractEmojis(beforeText).reverse());
+        }
+
+        // 3. 兜底：若触发词后是极短非标准符号，直接比对纯文本按钮
+        if (!picked) {
+            const shortToken = afterText.replace(/^[\s:：\-–—]+/, '').split(/\s+/)[0] || '';
+            if (shortToken && shortToken.length <= 6) {
+                const hit = btnInfos.find(b => normalizeEmoji(b.rawText) === normalizeEmoji(shortToken));
+                if (hit) picked = { btn: hit.btn, label: shortToken };
+            }
+        }
+
+        // 4. 兜底：匹配 Telegram 自定义表情 data-doc-id
+        if (!picked && snap.bodyDocIds.length) {
+            for (const docId of [...snap.bodyDocIds].reverse()) {
+                const hit = btnInfos.find(b => b.docIds.includes(docId));
+                if (hit) {
+                    picked = { btn: hit.btn, label: hit.rawText || `表情#${docId.slice(-4)}` };
+                    break;
+                }
+            }
+        }
+
+        if (!picked) return false;
+
+        rt.clickedKeys.add(dedupKey);
+        setTimeout(() => {
+            picked.btn.click();
+            addLog(`[${target.name}] 表情验证自动点击「${picked.label}」`, 'success');
+            updateGlobalStatus(`[${target.name}] 表情验证已点「${picked.label}」`, 'running', true);
+        }, 260);
+        return true;
+    }
+
+    // 每日签到引擎
     function startCheckinMonitor() {
         if (checkinMonitorTimer) workerTimer.clearInterval(checkinMonitorTimer);
         checkinMonitorTimer = workerTimer.setInterval(() => {
@@ -1957,7 +2092,6 @@
 
                 await sleep(500);
 
-                // 多步按钮链（支持 A > B > C）
                 const chainSteps = (bot.clickKeyword || '')
                     .split('>')
                     .map(s => s.trim())
@@ -1978,9 +2112,9 @@
                                 const snap = getBubbleSnapshot(el);
                                 const sig = snap.fullText + '||' + snap.buttonsSig;
                                 if (beforeState.get(id) === sig) continue;
-                                const btn = snap.buttons.find(b => (b.innerText || b.textContent || '').includes(kw));
-                                if (btn) {
-                                    btn.click();
+                                const btnIdx = snap.btnTexts.findIndex(txt => txt.includes(kw));
+                                if (btnIdx !== -1) {
+                                    snap.buttons[btnIdx].click();
                                     beforeState.set(id, sig);
                                     clicked = true;
                                     addLog(`[签到点击] ${bot.name}: 「${kw}」(${sIdx + 1}/${chainSteps.length})`, 'success');
@@ -1999,7 +2133,6 @@
                     await sleep(900);
                 }
 
-                // 抓取最新机器人回复摘要
                 let replySnippet = '';
                 const latestBubbles = getIncomingBubbles().slice(-6).reverse();
                 for (const el of latestBubbles) {
@@ -2041,7 +2174,7 @@
         }
     }
 
-    // 回复规则检测（支持最近20条、编辑变化、多步点击链、正则、区分大小写、条件自动回复）
+    // 回复规则检测
     function checkRepliesForTarget(target) {
         if (!isRunning || isPaused || !target.enableRules) return;
         if (target.hash && window.location.hash !== target.hash) return;
@@ -2051,6 +2184,7 @@
 
         const useRegex = !!target.useRegex;
         const caseSens = !!target.caseSensitive;
+        const emojiKwLines = parseLines(target.emojiVerifyKeywords);
         const clickLines = parseLines(target.clickKeywords);
         const ignoreList = parseLines(target.ignoreKeywords);
         const delayList = parseLines(target.delayKeywords);
@@ -2085,8 +2219,14 @@
                 st.buttonsSig = snap.buttonsSig;
             }
 
-            // 1. 多步按钮点击链
-            if (clickLines.length && snap.buttons.length && (isBrandNew || btnChanged)) {
+            // 1. 表情/图标一致验证自动点击
+            let emojiClicked = false;
+            if (emojiKwLines.length && snap.buttons.length && (isBrandNew || textChanged || btnChanged)) {
+                emojiClicked = tryAutoEmojiVerify(snap, target, rt, id, emojiKwLines, useRegex, caseSens);
+            }
+
+            // 2. 多步按钮点击链
+            if (!emojiClicked && clickLines.length && snap.buttons.length && (isBrandNew || btnChanged)) {
                 for (const line of clickLines) {
                     const steps = line.split('>').map(s => s.trim()).filter(Boolean);
                     if (!steps.length) continue;
@@ -2099,16 +2239,15 @@
                     const hitKey = `${id}::${line}::${prog.stepIdx}::${snap.buttonsSig}`;
                     if (rt.clickedKeys.has(hitKey)) continue;
 
-                    const btn = snap.buttons.find(b =>
-                        matchKeyword((b.innerText || b.textContent || '').trim(), expectedKw, useRegex, caseSens)
-                    );
-                    if (btn) {
+                    const btnIdx = snap.btnTexts.findIndex(txt => matchKeyword(txt, expectedKw, useRegex, caseSens));
+                    if (btnIdx !== -1) {
+                        const btn = snap.buttons[btnIdx];
+                        const btnLabel = snap.btnTexts[btnIdx];
                         rt.clickedKeys.add(hitKey);
                         const stepNum = prog.stepIdx + 1;
                         prog.stepIdx = stepNum >= steps.length ? 0 : stepNum;
                         prog.lastStepAt = Date.now();
                         rt.chainProgress.set(line, prog);
-                        const btnLabel = (btn.innerText || btn.textContent || '').trim();
                         setTimeout(() => {
                             btn.click();
                             addLog(`[${target.name}] 点击按钮「${btnLabel}」(${stepNum}/${steps.length})`, 'success');
@@ -2121,7 +2260,7 @@
 
             if (!snap.textOnly || (!isBrandNew && !textChanged)) continue;
 
-            // 2. 自动停止关键词（最高优先级）
+            // 3. 自动停止关键词
             const hitStop = stopList.find(kw => matchKeyword(snap.textOnly, kw, useRegex, caseSens));
             if (hitStop && st.firedStopSig !== snap.textOnly) {
                 st.firedStopSig = snap.textOnly;
@@ -2135,12 +2274,12 @@
                 return;
             }
 
-            // 3. 无视关键词 -> 跳过后续延迟/回复
+            // 4. 无视关键词
             if (ignoreList.some(kw => matchKeyword(snap.textOnly, kw, useRegex, caseSens))) {
                 continue;
             }
 
-            // 4. 条件自动回复
+            // 5. 条件自动回复
             for (const ar of autoReplies) {
                 if (st.firedReplies.has(ar.raw)) continue;
                 if (matchKeyword(snap.textOnly, ar.pattern, useRegex, caseSens)) {
@@ -2156,7 +2295,7 @@
                 }
             }
 
-            // 5. 智能延迟关键词
+            // 6. 智能延迟关键词
             if (delayList.some(kw => matchKeyword(snap.textOnly, kw, useRegex, caseSens)) && st.firedDelaySig !== snap.textOnly) {
                 const waitSec = extractWaitSeconds(snap.textOnly);
                 if (waitSec !== null && !isNaN(waitSec) && waitSec > 0) {
@@ -2197,7 +2336,6 @@
         const enabledList = getEnabledTargets();
         const now = Date.now();
 
-        // 检查最长运行时长停止条件
         for (const t of enabledList) {
             const rt = getRuntime(t.id);
             if (!rt.stopped && t.maxDurationMin > 0 && now - rt.startedAt >= t.maxDurationMin * 60000) {
@@ -2428,7 +2566,7 @@
         });
     }
 
-    // 检查更新（优先 GitHub API 绕过 Raw 缓存，失败自动回退 Raw）
+    // 检查更新（优先 GitHub API，失败回退 Raw）
     function isNewerVersion(remote, local) {
         const r = remote.split('.').map(Number);
         const l = local.split('.').map(Number);
@@ -2465,8 +2603,6 @@
         }
         const remoteVer = match[1].trim();
         if (isNewerVersion(remoteVer, currentVer)) {
-            hasUpdateAvailable = true;
-            latestRemoteVersion = remoteVer;
             shadow.getElementById('tg-as-update-btn').classList.add('has-update');
             addLog(`检测到新版本 v${remoteVer}`, 'success');
             if (!silent) {
@@ -2478,7 +2614,6 @@
                 }
             }
         } else {
-            hasUpdateAvailable = false;
             shadow.getElementById('tg-as-update-btn').classList.remove('has-update');
             if (!silent) updateGlobalStatus(`当前已是最新版本 (v${currentVer})`, currentStateType, true);
         }
