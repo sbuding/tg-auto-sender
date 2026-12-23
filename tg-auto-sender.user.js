@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      2.9.0
-// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、自定义逐条队列列表（增删改排序/批量导入/循环）、排队消息实时保存到本地文件、&& 组合规则、表情一致验证、运行日志、每日签到与一键更新
+// @version      3.0.1
+// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、自定义逐条队列、排队消息实时存本地、本地OCR高速图片算术验证、表情一致验证、多步按钮链、运行日志、每日签到与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -17,6 +17,8 @@
 // @grant        unsafeWindow
 // @connect      api.github.com
 // @connect      raw.githubusercontent.com
+// @connect      127.0.0.1
+// @connect      localhost
 // ==/UserScript==
 
 (function () {
@@ -53,6 +55,9 @@
             nextItemKeywords: '',
             saveOnQueueNext: false,
             saveMsgKeywords: '',
+            mathVerifyKeywords: '',
+            mathWaitSec: 2.5,
+            mathFailPause: true,
             emojiVerifyKeywords: '',
             emojiWaitSec: 2.2,
             clickKeywords: '',
@@ -63,7 +68,6 @@
             stopKeywords: ''
         }, overrides);
 
-        // 兼容从 v2.7/v2.8 升级：若旧配置已开启逐条队列但尚未有 queueItems，自动从 msg 按行迁移
         if (!Array.isArray(overrides.queueItems)) {
             if (base.queueMode && (base.msg || '').trim()) {
                 base.queueItems = (base.msg || '').split('\n').map(s => s.trim()).filter(Boolean);
@@ -84,7 +88,7 @@
             cmd: '',
             clickKeyword: '',
             lastCheckinDate: '',
-            lastStatus: 'pending', // pending | done | warn | fail
+            lastStatus: 'pending',
             lastTime: '',
             lastReplySummary: ''
         }, overrides);
@@ -95,13 +99,14 @@
             theme: 'light',
             collapsed: false,
             pos: null,
-            activeTab: 'sender', // sender | checkin
+            activeTab: 'sender',
             activeTargetId: null,
             targets: [],
             presets: [],
             settings: {
                 protectDraft: true,
-                notify: true
+                notify: true,
+                ocrUrl: 'http://127.0.0.1:8765/solve'
             },
             checkin: {
                 enabled: false,
@@ -111,7 +116,6 @@
         };
     }
 
-    // Worker 定时器（减少后台标签页节流，失败时无缝回退原生 setInterval）
     const workerTimer = (() => {
         let worker = null;
         let useFallback = false;
@@ -233,7 +237,11 @@
         const base = createEmptyStore();
         if (!data || typeof data !== 'object') return base;
         const merged = Object.assign(base, data);
-        merged.settings = Object.assign({ protectDraft: true, notify: true }, data.settings || {});
+        merged.settings = Object.assign({
+            protectDraft: true,
+            notify: true,
+            ocrUrl: 'http://127.0.0.1:8765/solve'
+        }, data.settings || {});
         merged.presets = Array.isArray(data.presets) ? data.presets : [];
         merged.targets = Array.isArray(data.targets)
             ? data.targets.map(t => createDefaultTarget(t))
@@ -255,7 +263,6 @@
     let shadow = null;
     let hostEl = null;
 
-    // 本地直写文件句柄（File System Access API）
     let localFileHandle = null;
     let fileWriteChain = Promise.resolve();
 
@@ -312,6 +319,24 @@
             if (typeof GM_notification === 'function') {
                 GM_notification({ title, text, timeout: 6000 });
             }
+        } catch (e) {}
+    }
+
+    function playAlertBeep() {
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(880, ctx.currentTime);
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.26);
         } catch (e) {}
     }
 
@@ -575,6 +600,82 @@
         addLog(`[${target.name}] 保存回执（${reasonLabel}），${dest}`, 'success');
     }
 
+    function getOcrSolveUrl() {
+        return (store.settings.ocrUrl || 'http://127.0.0.1:8765/solve').trim();
+    }
+
+    function testLocalOcrServer() {
+        const solveUrl = getOcrSolveUrl();
+        const healthUrl = solveUrl.replace(/\/solve\/?$/i, '/health');
+        const statusEl = shadow ? shadow.getElementById('tg-as-ocr-status') : null;
+        if (statusEl) {
+            statusEl.textContent = '正在连接本地识别服务...';
+            statusEl.style.color = 'var(--text-muted)';
+        }
+        GM_xmlhttpRequest({
+            method: 'GET',
+            url: `${healthUrl}?t=${Date.now()}`,
+            timeout: 4000,
+            onload: (res) => {
+                if (res.status === 200) {
+                    let info = '';
+                    try {
+                        const j = JSON.parse(res.responseText);
+                        const cvTag = j.opencv ? ' + OpenCV' : '';
+                        if (j.engines) info = `（${j.engines} 模型${cvTag}已就绪）`;
+                    } catch (e) {}
+                    if (statusEl) {
+                        statusEl.textContent = `连接成功 ${info}`;
+                        statusEl.style.color = 'var(--success)';
+                    }
+                    addLog(`本地 OCR 服务连接正常 ${info}`, 'success');
+                } else {
+                    if (statusEl) {
+                        statusEl.textContent = `响应异常 (HTTP ${res.status})`;
+                        statusEl.style.color = 'var(--danger)';
+                    }
+                }
+            },
+            onerror: () => {
+                if (statusEl) {
+                    statusEl.textContent = '连接失败，请确认已运行 python captcha_server.py';
+                    statusEl.style.color = 'var(--danger)';
+                }
+            },
+            ontimeout: () => {
+                if (statusEl) {
+                    statusEl.textContent = '连接超时，请检查本地服务是否启动';
+                    statusEl.style.color = 'var(--danger)';
+                }
+            }
+        });
+    }
+
+    function requestLocalOcrSolve(imageBase64, options) {
+        return new Promise((resolve) => {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: getOcrSolveUrl(),
+                headers: { 'Content-Type': 'application/json' },
+                data: JSON.stringify({ image: imageBase64, options }),
+                timeout: 10000,
+                onload: (res) => {
+                    if (res.status !== 200) {
+                        resolve({ ok: false, error: `HTTP ${res.status}` });
+                        return;
+                    }
+                    try {
+                        resolve(JSON.parse(res.responseText));
+                    } catch (e) {
+                        resolve({ ok: false, error: '返回数据非 JSON' });
+                    }
+                },
+                onerror: () => resolve({ ok: false, error: '无法连接本地 OCR 服务（请检查 captcha_server.py）' }),
+                ontimeout: () => resolve({ ok: false, error: '本地 OCR 识别超时' })
+            });
+        });
+    }
+
     const ICONS = {
         sun: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
         moon: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
@@ -627,6 +728,7 @@
             --cyan: #0891b2;
             --pink: #db2777;
             --teal: #0d9488;
+            --orange: #ea580c;
             --scroll-thumb: rgba(15, 23, 42, 0.18);
             --pill-bg: rgba(255, 255, 255, 0.84);
             color: var(--text-primary);
@@ -656,6 +758,7 @@
             --cyan: #22d3ee;
             --pink: #f472b6;
             --teal: #2dd4bf;
+            --orange: #fb923c;
             --scroll-thumb: rgba(255, 255, 255, 0.2);
             --pill-bg: rgba(18, 20, 26, 0.86);
         }
@@ -844,7 +947,6 @@
             margin-bottom: 7px; display: block; border-radius: 12px;
         }
 
-        /* 自定义逐条队列管理区 */
         .queue-strip {
             background: var(--surface-bg);
             border: 1px solid var(--surface-border);
@@ -1043,6 +1145,7 @@
         .rule-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 3px; font-size: 11px; font-weight: 600; gap: 4px; }
         .tag-pink { color: var(--pink); }
         .tag-teal { color: var(--teal); }
+        .tag-orange { color: var(--orange); }
         .tag-cyan { color: var(--cyan); }
         .tag-blue { color: var(--accent); }
         .tag-amber { color: var(--warning); }
@@ -1129,6 +1232,16 @@
             display: flex; align-items: center; justify-content: space-between;
             font-size: 11.5px; color: var(--text-secondary); padding: 4px 0;
         }
+        .ocr-config-box {
+            margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--surface-border);
+        }
+        .ocr-url-row {
+            display: flex; align-items: center; gap: 5px; margin-top: 4px;
+        }
+        .ocr-url-input {
+            flex: 1; min-width: 0; padding: 4px 7px; font-size: 11px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
         .setting-hint { font-size: 10.5px; color: var(--text-muted); line-height: 1.4; margin-top: 4px; }
 
         .cta-row { display: flex; gap: 6px; }
@@ -1170,7 +1283,7 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-host')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.9.0';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '3.0.1';
 
         hostEl = document.createElement('div');
         hostEl.id = 'tg-auto-sender-host';
@@ -1209,13 +1322,12 @@
                             <button class="icon-btn" id="tg-as-theme-btn" type="button" title="切换深/浅液态玻璃">${store.theme === 'dark' ? ICONS.sun : ICONS.moon}</button>
                             <button class="icon-btn" id="tg-as-saved-btn" type="button" title="本地保存记录与实时写入">${ICONS.save}<span class="save-count-dot"></span></button>
                             <button class="icon-btn" id="tg-as-log-btn" type="button" title="运行日志">${ICONS.log}</button>
-                            <button class="icon-btn" id="tg-as-settings-btn" type="button" title="全局设置与备份">${ICONS.settings}</button>
+                            <button class="icon-btn" id="tg-as-settings-btn" type="button" title="全局设置、本地OCR与备份">${ICONS.settings}</button>
                             <button class="icon-btn" id="tg-as-update-btn" type="button" title="检查更新">${ICONS.refresh}<span class="update-dot"></span></button>
                             <button class="icon-btn" id="tg-as-min-btn" type="button" title="收起为灵动胶囊">${ICONS.minimize}</button>
                         </div>
                     </div>
 
-                    <!-- 本地保存记录抽屉 -->
                     <div class="drawer" id="tg-as-saved-drawer">
                         <div class="drawer-title">
                             <span id="tg-as-saved-title">本地保存记录 (0)</span>
@@ -1231,7 +1343,6 @@
                         <div class="saved-list" id="tg-as-saved-list"></div>
                     </div>
 
-                    <!-- 全局设置与备份抽屉 -->
                     <div class="drawer" id="tg-as-settings-drawer">
                         <div class="drawer-title">
                             <span>全局设置与备份</span>
@@ -1241,10 +1352,18 @@
                             <button class="switch" id="tg-as-opt-draft" type="button" role="switch" aria-checked="${store.settings.protectDraft ? 'true' : 'false'}"><span class="switch-thumb"></span></button>
                         </div>
                         <div class="setting-row">
-                            <span>桌面通知（停止 / 签到完成）</span>
+                            <span>桌面通知（停止 / 失败 / 签到）</span>
                             <button class="switch" id="tg-as-opt-notify" type="button" role="switch" aria-checked="${store.settings.notify ? 'true' : 'false'}"><span class="switch-thumb"></span></button>
                         </div>
-                        <div class="chip-row" style="margin-top: 7px; margin-bottom: 4px;">
+                        <div class="ocr-config-box">
+                            <div style="font-size:11px; font-weight:600; color:var(--orange);">本地 Python 识别接口</div>
+                            <div class="ocr-url-row">
+                                <input class="ocr-url-input" id="tg-as-ocr-url" type="text" placeholder="http://127.0.0.1:8765/solve" value="${escapeHtml(store.settings.ocrUrl || 'http://127.0.0.1:8765/solve')}">
+                                <button class="mini-btn" id="tg-as-ocr-test" type="button">测试连接</button>
+                            </div>
+                            <div class="setting-hint" id="tg-as-ocr-status">需先在本机运行 python captcha_server.py</div>
+                        </div>
+                        <div class="chip-row" style="margin-top: 8px; margin-bottom: 4px;">
                             <button class="mini-btn" id="tg-as-export-btn" type="button">导出 JSON</button>
                             <button class="mini-btn" id="tg-as-import-btn" type="button">导入 JSON</button>
                             <button class="mini-btn danger" id="tg-as-clear-all-btn" type="button">清空全部</button>
@@ -1253,7 +1372,6 @@
                         <div class="setting-hint">快捷键：<b>Alt+S</b> 开始/停止，<b>Alt+P</b> 暂停/继续。数据已存入油猴跨端存储。</div>
                     </div>
 
-                    <!-- 运行日志抽屉 -->
                     <div class="drawer" id="tg-as-log-drawer">
                         <div class="drawer-title">
                             <span>运行日志</span>
@@ -1269,7 +1387,6 @@
                         <button class="seg-btn" id="tg-as-tab-checkin" type="button">每日签到</button>
                     </div>
 
-                    <!-- 模式一：定时发送 -->
                     <div class="view-pane" id="tg-as-pane-sender">
                         <div class="target-selector-row">
                             <select class="target-select" id="tg-as-target-select" title="选择要配置的用户"></select>
@@ -1296,10 +1413,8 @@
                                 </label>
                             </div>
 
-                            <!-- 单条普通发送框（开启逐条队列后自动隐藏） -->
                             <textarea class="main-textarea" id="tg-as-msg" rows="3" placeholder="输入定时发送的消息（支持多行）..."></textarea>
 
-                            <!-- 自定义逐条队列管理区 -->
                             <div class="queue-strip">
                                 <div class="queue-strip-top">
                                     <label class="queue-toggle-wrap" title="开启后可自定义添加多条链接/消息，命中切换触发词自动切到下一条">
@@ -1359,7 +1474,6 @@
                                 </div>
                             </div>
 
-                            <!-- 规则抽屉 -->
                             <div class="drawer" id="tg-as-rules-drawer">
                                 <div class="preset-row">
                                     <select class="preset-select" id="tg-as-preset-select"></select>
@@ -1387,6 +1501,18 @@
                                         <button class="mini-btn" id="tg-as-save-on-next" type="button" title="开启后命中队列切换词时同步保存该条消息">切队列同步存</button>
                                     </div>
                                     <textarea class="rule-textarea" id="tg-as-save-kw" rows="2" placeholder="留空不启用，如：排队中 &amp;&amp; 预冻结"></textarea>
+                                </div>
+
+                                <div class="rule-group">
+                                    <div class="rule-header">
+                                        <span class="tag-orange">图片算术验证触发词（本地 OCR 计算点选）</span>
+                                        <button class="mini-btn" id="tg-as-math-fail-pause" type="button" title="识别失败或未匹配选项时自动暂停并通知人工接管">失败暂停</button>
+                                    </div>
+                                    <textarea class="rule-textarea" id="tg-as-math-kw" rows="2" placeholder="留空不启用，如：算式的正确结果"></textarea>
+                                    <div class="buffer-row">
+                                        <span>点击后暂缓重发 (秒，0=不暂缓)</span>
+                                        <input class="num-input" id="tg-as-math-wait" type="number" min="0" step="0.1" style="width:54px;">
+                                    </div>
                                 </div>
 
                                 <div class="rule-group">
@@ -1451,7 +1577,6 @@
                         </div>
                     </div>
 
-                    <!-- 模式二：每日批量机器人签到 -->
                     <div class="view-pane" id="tg-as-pane-checkin">
                         <div class="bento-row">
                             <div class="bento-card">
@@ -1624,6 +1749,13 @@
             saveStore();
         });
 
+        const ocrUrlInput = shadow.getElementById('tg-as-ocr-url');
+        ocrUrlInput.addEventListener('input', () => {
+            store.settings.ocrUrl = ocrUrlInput.value.trim() || 'http://127.0.0.1:8765/solve';
+            saveStore();
+        });
+        shadow.getElementById('tg-as-ocr-test').addEventListener('click', testLocalOcrServer);
+
         shadow.getElementById('tg-as-export-btn').addEventListener('click', exportConfig);
         shadow.getElementById('tg-as-import-btn').addEventListener('click', () => {
             shadow.getElementById('tg-as-import-file').click();
@@ -1632,8 +1764,10 @@
         shadow.getElementById('tg-as-clear-all-btn').addEventListener('click', () => {
             if (!window.confirm('确定清空所有发送对象、签到机器人和规则预设吗？')) return;
             stopAll('已清空配置');
+            const keepOcr = store.settings.ocrUrl;
             store = createEmptyStore();
             store.theme = rootEl.getAttribute('data-theme') || 'light';
+            store.settings.ocrUrl = keepOcr;
             saveStore();
             renderTargetSelect();
             renderPresetSelect();
@@ -1718,7 +1852,6 @@
             }
         });
 
-        // 逐条队列开关与自定义管理事件
         shadow.getElementById('tg-as-queue-mode').addEventListener('click', () => {
             const t = getActiveTarget();
             if (!t) return;
@@ -1819,9 +1952,18 @@
             saveStore();
         });
 
+        shadow.getElementById('tg-as-math-fail-pause').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            t.mathFailPause = !t.mathFailPause;
+            shadow.getElementById('tg-as-math-fail-pause').classList.toggle('active', t.mathFailPause);
+            saveStore();
+        });
+
         [
             'tg-as-msg', 'tg-as-interval', 'tg-as-jitter', 'tg-as-max-count', 'tg-as-max-dur',
-            'tg-as-next-kw', 'tg-as-save-kw', 'tg-as-emoji-kw', 'tg-as-emoji-wait', 'tg-as-click-kw',
+            'tg-as-next-kw', 'tg-as-save-kw', 'tg-as-math-kw', 'tg-as-math-wait',
+            'tg-as-emoji-kw', 'tg-as-emoji-wait', 'tg-as-click-kw',
             'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-auto-reply', 'tg-as-stop-kw'
         ].forEach(id => {
             const el = shadow.getElementById(id);
@@ -1882,6 +2024,9 @@
                 t.nextItemKeywords = src.nextItemKeywords;
                 t.saveOnQueueNext = src.saveOnQueueNext;
                 t.saveMsgKeywords = src.saveMsgKeywords;
+                t.mathVerifyKeywords = src.mathVerifyKeywords;
+                t.mathWaitSec = src.mathWaitSec;
+                t.mathFailPause = src.mathFailPause;
                 t.emojiVerifyKeywords = src.emojiVerifyKeywords;
                 t.emojiWaitSec = src.emojiWaitSec;
                 t.clickKeywords = src.clickKeywords;
@@ -1911,6 +2056,9 @@
                     nextItemKeywords: src.nextItemKeywords,
                     saveOnQueueNext: src.saveOnQueueNext,
                     saveMsgKeywords: src.saveMsgKeywords,
+                    mathVerifyKeywords: src.mathVerifyKeywords,
+                    mathWaitSec: src.mathWaitSec,
+                    mathFailPause: src.mathFailPause,
                     emojiVerifyKeywords: src.emojiVerifyKeywords,
                     emojiWaitSec: src.emojiWaitSec,
                     clickKeywords: src.clickKeywords,
@@ -2037,9 +2185,9 @@
                 const currentHash = window.location.hash;
                 const matched = getEnabledTargets().find(t => !t.hash || t.hash === currentHash);
                 if (matched) checkRepliesForTarget(matched);
-            }, 120);
+            }, 40);
         });
-        mutationObserver.observe(container, { childList: true, subtree: true, characterData: true });
+        mutationObserver.observe(container, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['src'] });
     }
 
     function applyActiveTab(tab) {
@@ -2389,6 +2537,9 @@
         shadow.getElementById('tg-as-next-kw').value = t.nextItemKeywords || '';
         shadow.getElementById('tg-as-save-kw').value = t.saveMsgKeywords || '';
         shadow.getElementById('tg-as-save-on-next').classList.toggle('active', !!t.saveOnQueueNext);
+        shadow.getElementById('tg-as-math-kw').value = t.mathVerifyKeywords || '';
+        shadow.getElementById('tg-as-math-wait').value = t.mathWaitSec ?? 2.5;
+        shadow.getElementById('tg-as-math-fail-pause').classList.toggle('active', t.mathFailPause !== false);
         shadow.getElementById('tg-as-emoji-kw').value = t.emojiVerifyKeywords || '';
         shadow.getElementById('tg-as-emoji-wait').value = t.emojiWaitSec ?? 2.2;
         shadow.getElementById('tg-as-click-kw').value = t.clickKeywords || '';
@@ -2421,6 +2572,9 @@
         t.maxDurationMin = (!isNaN(md) && md >= 0) ? md : 0;
         t.nextItemKeywords = shadow.getElementById('tg-as-next-kw').value;
         t.saveMsgKeywords = shadow.getElementById('tg-as-save-kw').value;
+        t.mathVerifyKeywords = shadow.getElementById('tg-as-math-kw').value;
+        const mw = parseFloat(shadow.getElementById('tg-as-math-wait').value);
+        t.mathWaitSec = (!isNaN(mw) && mw >= 0) ? mw : 2.5;
         t.emojiVerifyKeywords = shadow.getElementById('tg-as-emoji-kw').value;
         const ew = parseFloat(shadow.getElementById('tg-as-emoji-wait').value);
         t.emojiWaitSec = (!isNaN(ew) && ew >= 0) ? ew : 2.2;
@@ -2458,6 +2612,7 @@
                 shadow.getElementById('tg-as-theme-btn').innerHTML = store.theme === 'dark' ? ICONS.sun : ICONS.moon;
                 shadow.getElementById('tg-as-opt-draft').setAttribute('aria-checked', store.settings.protectDraft ? 'true' : 'false');
                 shadow.getElementById('tg-as-opt-notify').setAttribute('aria-checked', store.settings.notify ? 'true' : 'false');
+                shadow.getElementById('tg-as-ocr-url').value = store.settings.ocrUrl || 'http://127.0.0.1:8765/solve';
                 shadow.getElementById('tg-as-checkin-enabled').setAttribute('aria-checked', store.checkin.enabled ? 'true' : 'false');
                 shadow.getElementById('tg-as-checkin-time').value = store.checkin.time || '09:00';
                 renderTargetSelect();
@@ -2522,7 +2677,6 @@
         });
     }
 
-    // Telegram DOM 工具
     function getInputBox() {
         return document.querySelector('.input-message-input[contenteditable="true"]') ||
                document.querySelector('#editable-message-text');
@@ -2621,6 +2775,79 @@
         return urls;
     }
 
+    function findBubbleCaptchaMedia(bubbleEl) {
+        const EXCLUDE_CLOSEST = '.reply-markup, .InlineButtons, .avatar, .Avatar, .reactions-container, reactions-element, .Reactions, .custom-emoji, .emoji';
+        const imgs = Array.from(bubbleEl.querySelectorAll('img')).filter(img => {
+            if (img.closest(EXCLUDE_CLOSEST)) return false;
+            if (img.classList.contains('emoji') || img.classList.contains('thumbnail')) return false;
+            if (img.getAttribute('alt') && img.getAttribute('alt').length <= 4) return false;
+            const w = img.naturalWidth || img.clientWidth || 0;
+            const h = img.naturalHeight || img.clientHeight || 0;
+            return img.complete && w >= 60 && h >= 25 && (img.currentSrc || img.src);
+        });
+        if (imgs.length) {
+            imgs.sort((a, b) => ((b.naturalWidth || b.clientWidth) * (b.naturalHeight || b.clientHeight)) - ((a.naturalWidth || a.clientWidth) * (a.naturalHeight || a.clientHeight)));
+            const best = imgs[0];
+            return {
+                el: best,
+                type: 'img',
+                sig: `${best.currentSrc || best.src}|${best.naturalWidth}x${best.naturalHeight}`
+            };
+        }
+
+        const canvases = Array.from(bubbleEl.querySelectorAll('canvas')).filter(c => {
+            if (c.closest(EXCLUDE_CLOSEST)) return false;
+            if (c.classList.contains('thumbnail')) return false;
+            return c.width >= 60 && c.height >= 25;
+        });
+        if (canvases.length) {
+            canvases.sort((a, b) => (b.width * b.height) - (a.width * a.height));
+            const best = canvases[0];
+            return {
+                el: best,
+                type: 'canvas',
+                sig: `canvas|${best.width}x${best.height}`
+            };
+        }
+        return null;
+    }
+
+    async function extractMediaAsBase64(media) {
+        if (!media || !media.el) return null;
+        if (media.type === 'canvas') {
+            try {
+                return media.el.toDataURL('image/png');
+            } catch (e) {
+                return null;
+            }
+        }
+        const img = media.el;
+        try {
+            const w = img.naturalWidth || img.clientWidth;
+            const h = img.naturalHeight || img.clientHeight;
+            if (!w || !h) return null;
+            const c = document.createElement('canvas');
+            c.width = w;
+            c.height = h;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(img, 0, 0, w, h);
+            return c.toDataURL('image/png');
+        } catch (e) {
+            try {
+                const resp = await fetch(img.currentSrc || img.src);
+                const blob = await resp.blob();
+                return await new Promise((res, rej) => {
+                    const fr = new FileReader();
+                    fr.onload = () => res(String(fr.result));
+                    fr.onerror = rej;
+                    fr.readAsDataURL(blob);
+                });
+            } catch (err) {
+                return null;
+            }
+        }
+    }
+
     function getBubbleSnapshot(el) {
         const buttons = getBubbleButtons(el);
         const btnTexts = buttons.map(b => extractNodeTextWithEmojis(b, false));
@@ -2631,8 +2858,10 @@
         const textOnly = extractNodeTextWithEmojis(bodyRoot, true);
         const bodyDocIds = extractCustomEmojiDocIds(bodyRoot, true);
         const bodyLinks = extractBodyLinks(bodyRoot);
+        const media = findBubbleCaptchaMedia(el);
+        const mediaSig = media ? media.sig : '';
         const fullText = [textOnly, buttonsSig].filter(Boolean).join('\n');
-        return { textOnly, fullText, buttons, btnTexts, btnDocIds, bodyDocIds, bodyLinks, buttonsSig };
+        return { textOnly, fullText, buttons, btnTexts, btnDocIds, bodyDocIds, bodyLinks, buttonsSig, media, mediaSig };
     }
 
     function markCurrentChatSeenFor(target) {
@@ -2643,11 +2872,14 @@
             rt.msgStateMap.set(id, {
                 textOnly: snap.textOnly,
                 buttonsSig: snap.buttonsSig,
+                mediaSig: snap.mediaSig,
                 firedDelaySig: snap.textOnly,
                 firedStopSig: snap.textOnly,
                 firedNext: true,
                 firedSave: true,
                 lastEmojiSig: '',
+                lastMathSig: snap.mediaSig ? `${snap.mediaSig}::${snap.buttonsSig}` : '',
+                mathInFlight: false,
                 firedReplies: new Set(parseAutoReplyLines(target.autoReplies).map(r => r.raw))
             });
         });
@@ -2749,7 +2981,105 @@
         }
     }
 
-    // 表情/图标一致验证匹配
+    function tryAutoMathVerify(bubbleEl, snap, target, rt, st, mathKwLines, useRegex, caseSens) {
+        if (!mathKwLines.length || !snap.buttons.length || !snap.textOnly) return false;
+        if (st.mathInFlight) return true;
+
+        const hitRule = mathKwLines.find(line => matchRuleLine(snap.textOnly, line, useRegex, caseSens));
+        if (!hitRule) return false;
+
+        const numericBtns = [];
+        snap.buttons.forEach((btn, idx) => {
+            const label = (snap.btnTexts[idx] || '').trim();
+            if (/^-?\d+(?:\.\d+)?$/.test(label)) {
+                numericBtns.push({ btn, label });
+            }
+        });
+        if (!numericBtns.length) return false;
+
+        if (!snap.media) {
+            if (rt.nextRunAt < Date.now() + 2500) rt.nextRunAt = Date.now() + 2500;
+            return true;
+        }
+
+        const mathSig = `${snap.mediaSig}::${snap.buttonsSig}`;
+        if (st.lastMathSig === mathSig) return false;
+
+        st.mathInFlight = true;
+        st.lastMathSig = mathSig;
+
+        const waitSec = parseFloat(target.mathWaitSec);
+        const waitMs = (!isNaN(waitSec) && waitSec >= 0) ? Math.round(waitSec * 1000) : 2500;
+        if (rt.nextRunAt < Date.now() + Math.max(waitMs, 5000)) {
+            rt.nextRunAt = Date.now() + Math.max(waitMs, 5000);
+        }
+
+        const handleMathFail = (reason) => {
+            const msg = `[${target.name}] 算术验证失败：${reason}`;
+            addLog(msg, 'error');
+            updateGlobalStatus(msg, 'error', true);
+            if (target.mathFailPause !== false && isRunning && !isPaused) {
+                isPaused = true;
+                pausedAt = Date.now();
+                updateCtaButtons();
+                playAlertBeep();
+                sendNotification('Telegram消息助手 - 需人工处理验证码', msg);
+                updateGlobalStatus('算术验证失败，已暂停等待人工处理', 'paused', true);
+            }
+        };
+
+        (async () => {
+            try {
+                updateGlobalStatus(`[${target.name}] 正在本地识别算术图片...`, 'waiting', true);
+                const b64 = await extractMediaAsBase64(snap.media);
+                if (!b64) {
+                    st.lastMathSig = '';
+                    handleMathFail('无法读取验证图片');
+                    return;
+                }
+
+                const options = numericBtns.map(x => x.label);
+                const res = await requestLocalOcrSolve(b64, options);
+
+                if (!isRunning || isPaused) return;
+                if (!res || !res.ok || !res.answer) {
+                    const rawHint = (res && Array.isArray(res.raw) && res.raw.length) ? ` [OCR:${res.raw.slice(0, 3).join('/')}]` : '';
+                    handleMathFail((res && res.error ? res.error : '未得出结果') + rawHint);
+                    return;
+                }
+
+                const ansStr = String(res.answer).trim();
+                const matched = numericBtns.filter(x => x.label === ansStr);
+                if (matched.length !== 1) {
+                    handleMathFail(`结果「${ansStr}」未唯一匹配候选按钮 [${options.join(', ')}]`);
+                    return;
+                }
+
+                const targetBtn = matched[0].btn;
+                if (!document.contains(targetBtn)) {
+                    addLog(`[${target.name}] 验证按钮已刷新，跳过旧点击`, 'warn');
+                    return;
+                }
+
+                if (waitMs > 0 && rt.nextRunAt < Date.now() + waitMs) {
+                    rt.nextRunAt = Date.now() + waitMs;
+                }
+
+                await sleep(60);
+                if (!isRunning || isPaused) return;
+                targetBtn.click();
+                const exprLabel = res.expr ? `${res.expr}=${ansStr}` : ansStr;
+                const msTag = res.ms ? ` (${res.ms}ms)` : '';
+                addLog(`[${target.name}] 算术验证识别「${exprLabel}」${msTag}，已点击「${ansStr}」`, 'success');
+                updateGlobalStatus(`[${target.name}] 算术验证已点「${ansStr}」${msTag}`, 'running', true);
+            } finally {
+                st.mathInFlight = false;
+            }
+        })();
+
+        return true;
+    }
+
     function tryAutoEmojiVerify(snap, target, rt, st, emojiKwLines, useRegex, caseSens) {
         if (!emojiKwLines.length || !snap.buttons.length || !snap.textOnly) return false;
 
@@ -2831,11 +3161,10 @@
             picked.btn.click();
             addLog(`[${target.name}] 表情验证自动点击「${picked.label}」`, 'success');
             updateGlobalStatus(`[${target.name}] 表情验证已点「${picked.label}」`, 'running', true);
-        }, 260);
+        }, 120);
         return true;
     }
 
-    // 每日签到引擎
     function startCheckinMonitor() {
         if (checkinMonitorTimer) workerTimer.clearInterval(checkinMonitorTimer);
         checkinMonitorTimer = workerTimer.setInterval(() => {
@@ -2999,7 +3328,6 @@
         }
     }
 
-    // 推进到队列下一条
     function advanceTargetQueue(target, rt, hitKw) {
         const { items, index } = ensureValidQueueIndex(target);
         if (!items.length) return false;
@@ -3046,7 +3374,6 @@
         return true;
     }
 
-    // 回复规则检测
     function checkRepliesForTarget(target) {
         if (!isRunning || isPaused || !target.enableRules) return;
         if (target.hash && window.location.hash !== target.hash) return;
@@ -3058,6 +3385,7 @@
         const caseSens = !!target.caseSensitive;
         const nextKwLines = parseLines(target.nextItemKeywords);
         const saveKwLines = parseLines(target.saveMsgKeywords);
+        const mathKwLines = parseLines(target.mathVerifyKeywords);
         const emojiKwLines = parseLines(target.emojiVerifyKeywords);
         const clickLines = parseLines(target.clickKeywords);
         const ignoreList = parseLines(target.ignoreKeywords);
@@ -3076,34 +3404,42 @@
             const isBrandNew = !st;
             const textChanged = !st || st.textOnly !== snap.textOnly;
             const btnChanged = !st || st.buttonsSig !== snap.buttonsSig;
+            const mediaChanged = !st || st.mediaSig !== snap.mediaSig;
 
-            if (!isBrandNew && !textChanged && !btnChanged) continue;
+            if (!isBrandNew && !textChanged && !btnChanged && !mediaChanged) continue;
 
             if (!st) {
                 st = {
                     textOnly: snap.textOnly,
                     buttonsSig: snap.buttonsSig,
+                    mediaSig: snap.mediaSig,
                     firedDelaySig: '',
                     firedStopSig: '',
                     firedNext: false,
                     firedSave: false,
                     lastEmojiSig: '',
+                    lastMathSig: '',
+                    mathInFlight: false,
                     firedReplies: new Set()
                 };
                 rt.msgStateMap.set(id, st);
             } else {
                 st.textOnly = snap.textOnly;
                 st.buttonsSig = snap.buttonsSig;
+                st.mediaSig = snap.mediaSig;
             }
 
-            // 1. 表情/图标一致验证自动点击
+            let mathHandled = false;
+            if (mathKwLines.length && snap.buttons.length && (isBrandNew || textChanged || btnChanged || mediaChanged)) {
+                mathHandled = tryAutoMathVerify(el, snap, target, rt, st, mathKwLines, useRegex, caseSens);
+            }
+
             let emojiClicked = false;
-            if (emojiKwLines.length && snap.buttons.length && (isBrandNew || textChanged || btnChanged)) {
+            if (!mathHandled && emojiKwLines.length && snap.buttons.length && (isBrandNew || textChanged || btnChanged)) {
                 emojiClicked = tryAutoEmojiVerify(snap, target, rt, st, emojiKwLines, useRegex, caseSens);
             }
 
-            // 2. 多步按钮点击链
-            if (!emojiClicked && clickLines.length && snap.buttons.length && (isBrandNew || btnChanged)) {
+            if (!mathHandled && !emojiClicked && clickLines.length && snap.buttons.length && (isBrandNew || btnChanged)) {
                 for (const line of clickLines) {
                     const steps = line.split('>').map(s => s.trim()).filter(Boolean);
                     if (!steps.length) continue;
@@ -3129,7 +3465,7 @@
                             btn.click();
                             addLog(`[${target.name}] 点击按钮「${btnLabel}」(${stepNum}/${steps.length})`, 'success');
                             updateGlobalStatus(`[${target.name}] 已点击「${btnLabel}」`, 'running', true);
-                        }, 120);
+                        }, 100);
                         break;
                     }
                 }
@@ -3137,7 +3473,6 @@
 
             if (!snap.textOnly || (!isBrandNew && !textChanged)) continue;
 
-            // 3. 保存消息到本地
             if (!st.firedSave) {
                 let saveReason = '';
                 if (saveKwLines.length) {
@@ -3154,7 +3489,6 @@
                 }
             }
 
-            // 4. 自动停止关键词
             const hitStop = stopList.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
             if (hitStop && st.firedStopSig !== snap.textOnly) {
                 st.firedStopSig = snap.textOnly;
@@ -3168,7 +3502,6 @@
                 return;
             }
 
-            // 5. 逐条队列：命中切换下一条触发词
             if (target.queueMode && nextKwLines.length && !st.firedNext) {
                 const hitNext = nextKwLines.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
                 if (hitNext) {
@@ -3179,12 +3512,10 @@
                 }
             }
 
-            // 6. 无视关键词
             if (ignoreList.some(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens))) {
                 continue;
             }
 
-            // 7. 条件自动回复
             for (const ar of autoReplies) {
                 if (st.firedReplies.has(ar.raw)) continue;
                 if (matchRuleLine(snap.textOnly, ar.pattern, useRegex, caseSens)) {
@@ -3200,7 +3531,6 @@
                 }
             }
 
-            // 8. 智能延迟关键词
             if (delayList.some(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens)) && st.firedDelaySig !== snap.textOnly) {
                 const waitSec = extractWaitSeconds(snap.textOnly);
                 if (waitSec !== null && !isNaN(waitSec) && waitSec > 0) {
@@ -3217,7 +3547,6 @@
         }
     }
 
-    // 多用户调度引擎
     function getEnabledTargets() {
         return store.targets.filter(t => {
             if (!t.enabled) return false;
@@ -3281,7 +3610,7 @@
             }
 
             checkRepliesForTarget(dueTarget);
-            if (rt.stopped || Date.now() < rt.nextRunAt) return;
+            if (rt.stopped || isPaused || Date.now() < rt.nextRunAt) return;
 
             let textToSend = dueTarget.msg.trim();
             let queueTag = '';
@@ -3405,7 +3734,7 @@
             const currentHash = window.location.hash;
             const matched = getEnabledTargets().find(t => !t.hash || t.hash === currentHash);
             if (matched) checkRepliesForTarget(matched);
-        }, 260);
+        }, 180);
 
         if (countdownTimer) workerTimer.clearInterval(countdownTimer);
         countdownTimer = workerTimer.setInterval(updateCountdownDisplay, 200);
@@ -3496,7 +3825,6 @@
         });
     }
 
-    // 检查更新（优先 GitHub API，失败回退 Raw）
     function isNewerVersion(remote, local) {
         const r = remote.split('.').map(Number);
         const l = local.split('.').map(Number);
