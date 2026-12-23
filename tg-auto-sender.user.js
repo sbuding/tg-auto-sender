@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram 定时重复发送消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      1.0.1
-// @description  在 Telegram Web (K/A版) 当前聊天窗口中按固定频率发送重复消息，支持限流自动延迟与一键检查更新
+// @version      1.0.2
+// @description  在 Telegram Web (K/A版) 当前聊天窗口中按固定频率发送重复消息，支持自定义回复检测规则与一键检查更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -17,7 +17,19 @@
     'use strict';
 
     const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js';
+    const STORAGE_KEY = 'tg_auto_sender_config_v1';
 
+    const DEFAULT_CONFIG = {
+        msg: '',
+        interval: 5,
+        enableRules: true,
+        delayKeywords: '您发送消息过快',
+        delayBuffer: 0.3,
+        ignoreKeywords: '当前验证队列已满',
+        stopKeywords: ''
+    };
+
+    let config = loadConfig();
     let timerId = null;
     let watchTimerId = null;
     let isRunning = false;
@@ -26,11 +38,52 @@
     let baseIntervalMs = 5000;
     const seenMsgIds = new Set();
 
+    function loadConfig() {
+        try {
+            const raw = localStorage.getItem(STORAGE_KEY);
+            if (raw) return Object.assign({}, DEFAULT_CONFIG, JSON.parse(raw));
+        } catch (e) {}
+        return Object.assign({}, DEFAULT_CONFIG);
+    }
+
+    function saveConfig() {
+        const msgEl = document.getElementById('tg-as-msg');
+        const intervalEl = document.getElementById('tg-as-interval');
+        const enableEl = document.getElementById('tg-as-enable-rules');
+        const delayKwEl = document.getElementById('tg-as-delay-kw');
+        const delayBufEl = document.getElementById('tg-as-delay-buf');
+        const ignoreKwEl = document.getElementById('tg-as-ignore-kw');
+        const stopKwEl = document.getElementById('tg-as-stop-kw');
+
+        if (!msgEl) return;
+
+        config = {
+            msg: msgEl.value,
+            interval: parseFloat(intervalEl.value) || 5,
+            enableRules: enableEl.checked,
+            delayKeywords: delayKwEl.value,
+            delayBuffer: isNaN(parseFloat(delayBufEl.value)) ? 0.3 : parseFloat(delayBufEl.value),
+            ignoreKeywords: ignoreKwEl.value,
+            stopKeywords: stopKwEl.value
+        };
+
+        try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+        } catch (e) {}
+    }
+
+    function parseLines(str) {
+        return (str || '')
+            .split('\n')
+            .map(s => s.trim())
+            .filter(Boolean);
+    }
+
     // 1. 创建悬浮控制面板
     function createUI() {
         if (document.getElementById('tg-auto-sender-panel')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.1';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '1.0.2';
 
         const panel = document.createElement('div');
         panel.id = 'tg-auto-sender-panel';
@@ -38,7 +91,7 @@
             position: fixed;
             bottom: 80px;
             right: 20px;
-            width: 268px;
+            width: 280px;
             background: #212121;
             color: #ffffff;
             border: 1px solid #3d3d3d;
@@ -47,23 +100,54 @@
             z-index: 99999;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             font-size: 13px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.45);
         `;
 
         panel.innerHTML = `
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; font-weight:bold;">
                 <span>TG 定时发送器 <span style="font-size:11px; color:#888; font-weight:normal;">v${currentVer}</span></span>
-                <div style="display:flex; align-items:center; gap:6px;">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <button id="tg-as-toggle-settings" title="回复规则设置" style="background:none; border:none; color:#bbb; cursor:pointer; font-size:12px; padding:0;">规则</button>
                     <button id="tg-as-update" title="检查更新" style="background:none; border:none; color:#3390ec; cursor:pointer; font-size:12px; padding:0;">更新</button>
                     <button id="tg-as-toggle-min" title="折叠/展开" style="background:none; border:none; color:#aaa; cursor:pointer; font-size:14px; padding:0 2px;">—</button>
                 </div>
             </div>
+
             <div id="tg-as-body">
-                <textarea id="tg-as-msg" rows="3" placeholder="输入要重复发送的消息..." style="width:100%; box-sizing:border-box; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:6px; padding:6px; resize:vertical; margin-bottom:8px; font-family:inherit; font-size:13px;"></textarea>
-                <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
-                    <label for="tg-as-interval">间隔(秒):</label>
-                    <input id="tg-as-interval" type="number" min="1" step="0.5" value="5" style="width:70px; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:4px;">
+                <textarea id="tg-as-msg" rows="3" placeholder="输入要重复发送的消息..." style="width:100%; box-sizing:border-box; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:6px; padding:6px; resize:vertical; margin-bottom:8px; font-family:inherit; font-size:12px;"></textarea>
+
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <label for="tg-as-interval">间隔(秒):</label>
+                        <input id="tg-as-interval" type="number" min="1" step="0.5" style="width:64px; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:3px 5px;">
+                    </div>
+                    <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:#ccc; cursor:pointer;">
+                        <input id="tg-as-enable-rules" type="checkbox"> 启用规则
+                    </label>
                 </div>
+
+                <!-- 可折叠的自定义回复规则区 -->
+                <div id="tg-as-settings-box" style="display:none; background:#1a1a1a; border:1px solid #383838; border-radius:6px; padding:8px; margin-bottom:8px; font-size:12px;">
+                    <div style="margin-bottom:6px;">
+                        <div style="color:#ff9800; margin-bottom:3px;">智能延迟关键词（每行一个，自动提取秒/分）</div>
+                        <textarea id="tg-as-delay-kw" rows="2" placeholder="例如：您发送消息过快" style="width:100%; box-sizing:border-box; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:4px; font-size:12px; resize:vertical;"></textarea>
+                        <div style="display:flex; align-items:center; gap:6px; margin-top:4px; color:#bbb;">
+                            <label for="tg-as-delay-buf">额外缓冲(秒):</label>
+                            <input id="tg-as-delay-buf" type="number" min="0" step="0.1" style="width:56px; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:2px 4px;">
+                        </div>
+                    </div>
+
+                    <div style="margin-bottom:6px;">
+                        <div style="color:#aaa; margin-bottom:3px;">无视关键词（每行一个，匹配后继续发）</div>
+                        <textarea id="tg-as-ignore-kw" rows="2" placeholder="例如：当前验证队列已满" style="width:100%; box-sizing:border-box; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:4px; font-size:12px; resize:vertical;"></textarea>
+                    </div>
+
+                    <div>
+                        <div style="color:#4caf50; margin-bottom:3px;">自动停止关键词（每行一个，留空不启用）</div>
+                        <textarea id="tg-as-stop-kw" rows="2" placeholder="例如：验证成功" style="width:100%; box-sizing:border-box; background:#2c2c2c; color:#fff; border:1px solid #444; border-radius:4px; padding:4px; font-size:12px; resize:vertical;"></textarea>
+                    </div>
+                </div>
+
                 <div style="display:flex; gap:8px; margin-bottom:8px;">
                     <button id="tg-as-start" style="flex:1; background:#3390ec; color:#fff; border:none; border-radius:6px; padding:6px; cursor:pointer; font-weight:bold;">开始发送</button>
                     <button id="tg-as-stop" disabled style="flex:1; background:#555; color:#ccc; border:none; border-radius:6px; padding:6px; cursor:not-allowed;">停止</button>
@@ -74,12 +158,38 @@
 
         document.body.appendChild(panel);
 
+        // 回填已保存的配置
+        document.getElementById('tg-as-msg').value = config.msg;
+        document.getElementById('tg-as-interval').value = config.interval;
+        document.getElementById('tg-as-enable-rules').checked = config.enableRules;
+        document.getElementById('tg-as-delay-kw').value = config.delayKeywords;
+        document.getElementById('tg-as-delay-buf').value = config.delayBuffer;
+        document.getElementById('tg-as-ignore-kw').value = config.ignoreKeywords;
+        document.getElementById('tg-as-stop-kw').value = config.stopKeywords;
+
+        // 输入变化时自动保存
+        ['tg-as-msg', 'tg-as-interval', 'tg-as-enable-rules', 'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-stop-kw']
+            .forEach(id => {
+                document.getElementById(id).addEventListener('change', saveConfig);
+                document.getElementById(id).addEventListener('input', saveConfig);
+            });
+
+        // 折叠主面板
         const toggleBtn = document.getElementById('tg-as-toggle-min');
         const bodyDiv = document.getElementById('tg-as-body');
         toggleBtn.addEventListener('click', () => {
             const isHidden = bodyDiv.style.display === 'none';
             bodyDiv.style.display = isHidden ? 'block' : 'none';
             toggleBtn.textContent = isHidden ? '—' : '+';
+        });
+
+        // 展开/收起规则设置
+        const settingsBtn = document.getElementById('tg-as-toggle-settings');
+        const settingsBox = document.getElementById('tg-as-settings-box');
+        settingsBtn.addEventListener('click', () => {
+            const isHidden = settingsBox.style.display === 'none';
+            settingsBox.style.display = isHidden ? 'block' : 'none';
+            settingsBtn.style.color = isHidden ? '#3390ec' : '#bbb';
         });
 
         document.getElementById('tg-as-update').addEventListener('click', checkUpdate);
@@ -100,7 +210,6 @@
     }
 
     function getIncomingBubbles() {
-        // Web K 接收消息 || Web A 接收消息
         const webK = document.querySelectorAll('.bubble.is-in');
         if (webK.length > 0) return Array.from(webK);
         return Array.from(document.querySelectorAll('.Message:not(.own)'));
@@ -113,7 +222,7 @@
                el.innerText.trim().slice(0, 60);
     }
 
-    // 3. 监听机器人回复逻辑
+    // 3. 监听机器人回复逻辑（按自定义规则处理）
     function markExistingMessagesSeen() {
         seenMsgIds.clear();
         getIncomingBubbles().forEach(el => {
@@ -122,12 +231,26 @@
         });
     }
 
-    function checkIncomingReplies() {
-        if (!isRunning) return;
+    function extractWaitSeconds(text) {
+        // 优先匹配秒（支持小数，如 1.9 秒）
+        const secMatch = text.match(/([\d.]+)\s*(?:秒|s|sec)/i);
+        if (secMatch) return parseFloat(secMatch[1]);
 
-        const bubbles = getIncomingBubbles();
-        // 只检查最新的 5 条接收消息，保证性能
-        const recent = bubbles.slice(-5);
+        // 其次匹配分钟（如 4 分钟）
+        const minMatch = text.match(/([\d.]+)\s*(?:分钟|分|min)/i);
+        if (minMatch) return parseFloat(minMatch[1]) * 60;
+
+        return null;
+    }
+
+    function checkIncomingReplies() {
+        if (!isRunning || !config.enableRules) return;
+
+        const ignoreList = parseLines(config.ignoreKeywords);
+        const delayList = parseLines(config.delayKeywords);
+        const stopList = parseLines(config.stopKeywords);
+
+        const recent = getIncomingBubbles().slice(-5);
 
         for (const el of recent) {
             const id = getBubbleId(el);
@@ -135,20 +258,29 @@
             seenMsgIds.add(id);
 
             const text = (el.innerText || '').trim();
+            if (!text) continue;
 
-            // 规则 1：队列已满 -> 无视，继续按原计划发送
-            if (text.includes('当前验证队列已满')) {
+            // 优先级 1：命中自动停止关键词
+            const hitStop = stopList.find(kw => text.includes(kw));
+            if (hitStop) {
+                stopSending();
+                updateStatus(`命中停止词「${hitStop}」，已自动停止（共发 ${sentCount} 次）`, '#4caf50');
+                return;
+            }
+
+            // 优先级 2：命中无视关键词 -> 直接跳过
+            if (ignoreList.some(kw => text.includes(kw))) {
                 continue;
             }
 
-            // 规则 2：发送过快 -> 按提示秒数 + 0.3s 缓冲延迟下一次发送
-            const rateMatch = text.match(/您发送消息过快[！!]?\s*请等待\s*([\d.]+)\s*秒/);
-            if (rateMatch) {
-                const waitSec = parseFloat(rateMatch[1]);
-                if (!isNaN(waitSec) && waitSec > 0) {
-                    const delayMs = Math.ceil((waitSec + 0.3) * 1000);
+            // 优先级 3：命中智能延迟关键词 -> 提取等待时间 + 缓冲
+            if (delayList.some(kw => text.includes(kw))) {
+                const waitSec = extractWaitSeconds(text);
+                if (waitSec !== null && !isNaN(waitSec) && waitSec > 0) {
+                    const totalSec = waitSec + (config.delayBuffer || 0);
+                    const delayMs = Math.ceil(totalSec * 1000);
                     scheduleNext(delayMs);
-                    updateStatus(`触发限流，延迟 ${(waitSec + 0.3).toFixed(1)} 秒后继续（已发 ${sentCount} 次）`, '#ff9800');
+                    updateStatus(`命中延迟规则，等待 ${totalSec.toFixed(1)} 秒后继续（已发 ${sentCount} 次）`, '#ff9800');
                 }
             }
         }
@@ -206,8 +338,9 @@
 
     // 5. 启动与停止控制
     function startSending() {
-        const msg = document.getElementById('tg-as-msg').value.trim();
-        const intervalSec = parseFloat(document.getElementById('tg-as-interval').value);
+        saveConfig();
+        const msg = config.msg.trim();
+        const intervalSec = config.interval;
 
         if (!msg) {
             alert('请先输入要发送的消息内容！');
@@ -226,11 +359,9 @@
         markExistingMessagesSeen();
         toggleButtons(true);
 
-        // 启动回复监听（每 300ms 检查一次新回复）
         if (watchTimerId) clearInterval(watchTimerId);
         watchTimerId = setInterval(checkIncomingReplies, 300);
 
-        // 立即发送第一条，并排程下一条
         sendMessage(currentMsg);
         scheduleNext(baseIntervalMs);
     }
