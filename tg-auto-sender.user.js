@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      2.8.0
-// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、多链接逐条队列自动切换/循环、排队消息实时保存到本地文件、&& 组合规则、表情一致验证、运行日志、每日签到与一键更新
+// @version      2.9.0
+// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、自定义逐条队列列表（增删改排序/批量导入/循环）、排队消息实时保存到本地文件、&& 组合规则、表情一致验证、运行日志、每日签到与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -33,13 +33,14 @@
     const EMOJI_TOKEN_RE = /(?:\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
 
     function createDefaultTarget(overrides = {}) {
-        return Object.assign({
+        const base = Object.assign({
             id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
             name: '未命名聊天',
             hash: '',
             enabled: true,
             msg: '',
             queueMode: false,
+            queueItems: [],
             loopQueue: false,
             queueIndex: 0,
             interval: 5,
@@ -61,6 +62,18 @@
             autoReplies: '',
             stopKeywords: ''
         }, overrides);
+
+        // 兼容从 v2.7/v2.8 升级：若旧配置已开启逐条队列但尚未有 queueItems，自动从 msg 按行迁移
+        if (!Array.isArray(overrides.queueItems)) {
+            if (base.queueMode && (base.msg || '').trim()) {
+                base.queueItems = (base.msg || '').split('\n').map(s => s.trim()).filter(Boolean);
+            } else {
+                base.queueItems = [];
+            }
+        } else {
+            base.queueItems = overrides.queueItems.map(s => String(s)).filter(s => s.trim());
+        }
+        return base;
     }
 
     function createDefaultCheckinBot(overrides = {}) {
@@ -330,7 +343,9 @@
     }
 
     function getQueueItems(target) {
-        return parseLines(target ? target.msg : '');
+        if (!target) return [];
+        if (!Array.isArray(target.queueItems)) target.queueItems = [];
+        return target.queueItems;
     }
 
     function ensureValidQueueIndex(target) {
@@ -570,8 +585,10 @@
         refresh: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>`,
         minimize: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>`,
         plus: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
-        edit: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`,
-        trash: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`,
+        edit: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`,
+        trash: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>`,
+        up: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>`,
+        down: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
         play: `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l15 8-15 8V4z"/></svg>`,
         pause: `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`,
         stop: `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>`,
@@ -714,6 +731,7 @@
         .icon-btn:hover { background: var(--surface-hover); border-color: var(--surface-border); color: var(--text-primary); }
         .icon-btn.active { background: var(--accent-glow); color: var(--accent); }
         .icon-btn.file-bound { color: var(--success); }
+        .icon-btn:disabled { opacity: 0.3; cursor: not-allowed; pointer-events: none; }
         .update-dot {
             display: none; position: absolute; top: 3px; right: 3px;
             width: 6px; height: 6px; border-radius: 50%; background: var(--danger);
@@ -816,9 +834,9 @@
         }
         textarea::placeholder, input::placeholder { color: var(--text-muted); }
 
-        textarea::-webkit-scrollbar, .drawer::-webkit-scrollbar, .checkin-list::-webkit-scrollbar, .log-list::-webkit-scrollbar, .saved-list::-webkit-scrollbar { width: 5px; }
-        textarea::-webkit-scrollbar-track, .drawer::-webkit-scrollbar-track, .checkin-list::-webkit-scrollbar-track, .log-list::-webkit-scrollbar-track, .saved-list::-webkit-scrollbar-track { background: transparent; }
-        textarea::-webkit-scrollbar-thumb, .drawer::-webkit-scrollbar-thumb, .checkin-list::-webkit-scrollbar-thumb, .log-list::-webkit-scrollbar-thumb, .saved-list::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
+        textarea::-webkit-scrollbar, .drawer::-webkit-scrollbar, .checkin-list::-webkit-scrollbar, .log-list::-webkit-scrollbar, .saved-list::-webkit-scrollbar, .queue-items-list::-webkit-scrollbar { width: 5px; }
+        textarea::-webkit-scrollbar-track, .drawer::-webkit-scrollbar-track, .checkin-list::-webkit-scrollbar-track, .log-list::-webkit-scrollbar-track, .saved-list::-webkit-scrollbar-track, .queue-items-list::-webkit-scrollbar-track { background: transparent; }
+        textarea::-webkit-scrollbar-thumb, .drawer::-webkit-scrollbar-thumb, .checkin-list::-webkit-scrollbar-thumb, .log-list::-webkit-scrollbar-thumb, .saved-list::-webkit-scrollbar-thumb, .queue-items-list::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
 
         .main-textarea {
             width: 100%; min-height: 60px; padding: 8px 10px;
@@ -826,11 +844,12 @@
             margin-bottom: 7px; display: block; border-radius: 12px;
         }
 
+        /* 自定义逐条队列管理区 */
         .queue-strip {
             background: var(--surface-bg);
             border: 1px solid var(--surface-border);
             border-radius: 12px;
-            padding: 6px 8px;
+            padding: 7px 8px;
             margin-bottom: 8px;
         }
         .queue-strip-top {
@@ -843,7 +862,7 @@
             display: flex;
             align-items: center;
             gap: 6px;
-            font-size: 11px;
+            font-size: 11.5px;
             font-weight: 600;
             color: var(--text-secondary);
             cursor: pointer;
@@ -864,19 +883,113 @@
             color: var(--accent);
             white-space: nowrap;
         }
-        .queue-preview {
+        .queue-body {
             display: none;
-            margin-top: 5px;
-            padding-top: 4px;
+            margin-top: 7px;
+            padding-top: 7px;
             border-top: 1px dashed var(--surface-border);
-            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-            font-size: 10px;
+        }
+        .queue-body.show { display: block; }
+
+        .queue-add-input {
+            width: 100%;
+            min-height: 44px;
+            padding: 6px 8px;
+            font-size: 11.5px;
+            line-height: 1.4;
+            resize: vertical;
+            display: block;
+            border-radius: 9px;
+            background: var(--option-bg);
+        }
+        .queue-add-actions {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            margin-top: 5px;
+            margin-bottom: 7px;
+        }
+        .queue-add-btn {
+            flex: 1;
+            height: 26px;
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            background: var(--accent-glow);
+            color: var(--accent);
+            font-family: inherit;
+            font-size: 11.5px;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            transition: all 0.15s ease;
+        }
+        .queue-add-btn:hover { background: var(--accent); color: #ffffff; }
+
+        .queue-items-list {
+            max-height: 150px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .queue-empty-tip {
+            text-align: center;
+            font-size: 11px;
             color: var(--text-muted);
+            padding: 10px 6px;
+            border-radius: 8px;
+            background: var(--option-bg);
+            border: 1px dashed var(--surface-border);
+        }
+        .queue-item-card {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 6px;
+            border-radius: 8px;
+            background: var(--option-bg);
+            border: 1px solid var(--surface-border);
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .queue-item-card.current {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 1.5px var(--accent-glow);
+        }
+        .queue-item-idx {
+            font-size: 10px;
+            font-weight: 700;
+            padding: 1px 5px;
+            border-radius: 5px;
+            background: var(--surface-bg);
+            color: var(--text-muted);
+            flex-shrink: 0;
+            cursor: pointer;
+        }
+        .queue-item-card.current .queue-item-idx {
+            background: var(--accent);
+            color: #ffffff;
+        }
+        .queue-item-text {
+            flex: 1;
+            min-width: 0;
+            font-size: 11px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            color: var(--text-primary);
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
+            cursor: pointer;
         }
-        .queue-preview.show { display: block; }
+        .queue-item-text:hover { color: var(--accent); }
+        .queue-item-btns {
+            display: flex;
+            align-items: center;
+            gap: 1px;
+            flex-shrink: 0;
+        }
 
         .bento-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 8px; }
         .bento-card {
@@ -949,7 +1062,6 @@
             border-radius: 12px;
         }
 
-        /* 本地保存记录列表 */
         .file-status-line {
             font-size: 10.5px; color: var(--text-muted); margin-bottom: 6px;
             overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1058,7 +1170,7 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-host')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.8.0';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.9.0';
 
         hostEl = document.createElement('div');
         hostEl.id = 'tg-auto-sender-host';
@@ -1184,12 +1296,13 @@
                                 </label>
                             </div>
 
+                            <!-- 单条普通发送框（开启逐条队列后自动隐藏） -->
                             <textarea class="main-textarea" id="tg-as-msg" rows="3" placeholder="输入定时发送的消息（支持多行）..."></textarea>
 
-                            <!-- 逐条队列模式控制栏 -->
+                            <!-- 自定义逐条队列管理区 -->
                             <div class="queue-strip">
                                 <div class="queue-strip-top">
-                                    <label class="queue-toggle-wrap" title="开启后每行作为一条独立链接/消息，命中切换触发词后自动切到下一条">
+                                    <label class="queue-toggle-wrap" title="开启后可自定义添加多条链接/消息，命中切换触发词自动切到下一条">
                                         <span>逐条队列</span>
                                         <button class="switch" id="tg-as-queue-mode" type="button" role="switch" aria-checked="false" style="transform:scale(0.86); transform-origin:left center;">
                                             <span class="switch-thumb"></span>
@@ -1202,7 +1315,17 @@
                                         <button class="mini-btn" id="tg-as-queue-reset" type="button" title="重置回到第1条">重置</button>
                                     </div>
                                 </div>
-                                <div class="queue-preview" id="tg-as-queue-preview"></div>
+
+                                <div class="queue-body" id="tg-as-queue-body">
+                                    <textarea class="queue-add-input" id="tg-as-queue-input" rows="2" placeholder="输入单条或粘贴多行链接，点下方 + 添加（Ctrl+Enter 快捷添加）"></textarea>
+                                    <div class="queue-add-actions">
+                                        <button class="queue-add-btn" id="tg-as-queue-add" type="button">${ICONS.plus} <span>添加到队列</span></button>
+                                        <button class="mini-btn" id="tg-as-queue-import" type="button" title="从本地 .txt 文件逐行导入">导入 TXT</button>
+                                        <button class="mini-btn danger" id="tg-as-queue-clear" type="button" title="清空所有队列条目">清空</button>
+                                        <input type="file" id="tg-as-queue-import-file" accept=".txt,.csv" style="display:none;">
+                                    </div>
+                                    <div class="queue-items-list" id="tg-as-queue-list"></div>
+                                </div>
                             </div>
 
                             <div class="bento-row">
@@ -1381,6 +1504,25 @@
         setTimeout(() => checkUpdate(true), 2500);
     }
 
+    function addLinesToActiveQueue(rawText) {
+        const t = getActiveTarget();
+        if (!t) return 0;
+        const lines = parseLines(rawText);
+        if (!lines.length) {
+            updateGlobalStatus('请先输入要添加到队列的内容', 'error', true);
+            return 0;
+        }
+        const items = getQueueItems(t);
+        items.push(...lines);
+        ensureValidQueueIndex(t);
+        saveStore();
+        renderQueueUI();
+        updateCtaButtons();
+        addLog(`[${t.name}] 已添加 ${lines.length} 条至队列（共 ${items.length} 条）`, 'success');
+        updateGlobalStatus(`已添加 ${lines.length} 条到队列`, currentStateType, true);
+        return lines.length;
+    }
+
     function bindEvents() {
         const themeBtn = shadow.getElementById('tg-as-theme-btn');
         const rootEl = shadow.getElementById('tg-as-root');
@@ -1391,7 +1533,6 @@
             saveStore();
         });
 
-        // 本地保存记录抽屉
         const savedBtn = shadow.getElementById('tg-as-saved-btn');
         const savedDrawer = shadow.getElementById('tg-as-saved-drawer');
         savedBtn.addEventListener('click', () => {
@@ -1577,6 +1718,7 @@
             }
         });
 
+        // 逐条队列开关与自定义管理事件
         shadow.getElementById('tg-as-queue-mode').addEventListener('click', () => {
             const t = getActiveTarget();
             if (!t) return;
@@ -1618,6 +1760,55 @@
             const rt = getRuntime(t.id);
             rt.chainProgress.clear();
             addLog(`[${t.name}] 队列进度已重置为第 1 条`);
+        });
+
+        const queueInput = shadow.getElementById('tg-as-queue-input');
+        shadow.getElementById('tg-as-queue-add').addEventListener('click', () => {
+            if (addLinesToActiveQueue(queueInput.value) > 0) {
+                queueInput.value = '';
+                queueInput.focus();
+            }
+        });
+
+        queueInput.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                if (addLinesToActiveQueue(queueInput.value) > 0) {
+                    queueInput.value = '';
+                }
+            }
+        });
+
+        shadow.getElementById('tg-as-queue-import').addEventListener('click', () => {
+            shadow.getElementById('tg-as-queue-import-file').click();
+        });
+
+        shadow.getElementById('tg-as-queue-import-file').addEventListener('change', (e) => {
+            const file = e.target.files && e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                addLinesToActiveQueue(String(reader.result || ''));
+                e.target.value = '';
+            };
+            reader.readAsText(file);
+        });
+
+        shadow.getElementById('tg-as-queue-clear').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            const items = getQueueItems(t);
+            if (!items.length) return;
+            if (!window.confirm(`确定清空「${t.name}」的 ${items.length} 条队列内容吗？`)) return;
+            t.queueItems = [];
+            t.queueIndex = 0;
+            saveStore();
+            renderQueueUI();
+            updateCtaButtons();
+            addLog(`[${t.name}] 已清空队列`, 'warn');
+            if (isRunning && getEnabledTargets().filter(x => !getRuntime(x.id).stopped).length === 0) {
+                stopAll('队列已清空');
+            }
         });
 
         shadow.getElementById('tg-as-save-on-next').addEventListener('click', () => {
@@ -1960,33 +2151,100 @@
         const t = getActiveTarget();
         if (!t) return;
 
+        const msgEl = shadow.getElementById('tg-as-msg');
         const modeSwitch = shadow.getElementById('tg-as-queue-mode');
         const controls = shadow.getElementById('tg-as-queue-controls');
+        const bodyEl = shadow.getElementById('tg-as-queue-body');
         const progressEl = shadow.getElementById('tg-as-queue-progress');
         const loopBtn = shadow.getElementById('tg-as-queue-loop');
-        const previewEl = shadow.getElementById('tg-as-queue-preview');
-        const msgEl = shadow.getElementById('tg-as-msg');
+        const listEl = shadow.getElementById('tg-as-queue-list');
 
-        modeSwitch.setAttribute('aria-checked', t.queueMode ? 'true' : 'false');
-        controls.classList.toggle('show', !!t.queueMode);
+        const isQueue = !!t.queueMode;
+        msgEl.style.display = isQueue ? 'none' : 'block';
+        modeSwitch.setAttribute('aria-checked', isQueue ? 'true' : 'false');
+        controls.classList.toggle('show', isQueue);
+        bodyEl.classList.toggle('show', isQueue);
         loopBtn.classList.toggle('active', !!t.loopQueue);
 
-        if (t.queueMode) {
-            msgEl.placeholder = '每行粘贴一条链接/消息，命中「切换触发词」后自动切下一条...';
-            const { items, index } = ensureValidQueueIndex(t);
-            progressEl.textContent = items.length ? `${index + 1}/${items.length}` : '0/0';
-            if (items.length) {
-                previewEl.textContent = `当前 #${index + 1}: ${items[index]}`;
-                previewEl.title = items[index];
-                previewEl.classList.add('show');
-            } else {
-                previewEl.textContent = '';
-                previewEl.classList.remove('show');
-            }
-        } else {
-            msgEl.placeholder = '输入定时发送的消息（支持多行）...';
-            previewEl.classList.remove('show');
+        if (!isQueue) return;
+
+        const { items, index } = ensureValidQueueIndex(t);
+        progressEl.textContent = items.length ? `${index + 1}/${items.length}` : '0/0';
+        listEl.innerHTML = '';
+
+        if (!items.length) {
+            listEl.innerHTML = `<div class="queue-empty-tip">队列为空，请在上方输入/粘贴链接点「+ 添加到队列」或导入 TXT</div>`;
+            return;
         }
+
+        items.forEach((item, idx) => {
+            const isCurrent = idx === index;
+            const card = document.createElement('div');
+            card.className = 'queue-item-card' + (isCurrent ? ' current' : '');
+            card.innerHTML = `
+                <span class="queue-item-idx" title="点击设为当前发送项">${isCurrent ? `当前 #${idx + 1}` : `#${idx + 1}`}</span>
+                <span class="queue-item-text" title="${escapeHtml(item)}">${escapeHtml(item)}</span>
+                <div class="queue-item-btns">
+                    <button class="icon-btn" data-q-up="${idx}" type="button" title="上移" style="width:18px; height:18px;" ${idx === 0 ? 'disabled' : ''}>${ICONS.up}</button>
+                    <button class="icon-btn" data-q-down="${idx}" type="button" title="下移" style="width:18px; height:18px;" ${idx === items.length - 1 ? 'disabled' : ''}>${ICONS.down}</button>
+                    <button class="icon-btn" data-q-edit="${idx}" type="button" title="编辑" style="width:18px; height:18px;">${ICONS.edit}</button>
+                    <button class="icon-btn" data-q-del="${idx}" type="button" title="删除" style="width:18px; height:18px;">${ICONS.trash}</button>
+                </div>
+            `;
+
+            const selectAsCurrent = () => {
+                t.queueIndex = idx;
+                saveStore();
+                renderQueueUI();
+                const rt = getRuntime(t.id);
+                rt.chainProgress.clear();
+                addLog(`[${t.name}] 已定位到队列第 ${idx + 1}/${items.length} 条`);
+            };
+            card.querySelector('.queue-item-idx').addEventListener('click', selectAsCurrent);
+            card.querySelector('.queue-item-text').addEventListener('click', selectAsCurrent);
+
+            card.querySelector(`[data-q-up="${idx}"]`).addEventListener('click', () => {
+                if (idx <= 0) return;
+                [items[idx - 1], items[idx]] = [items[idx], items[idx - 1]];
+                if (t.queueIndex === idx) t.queueIndex = idx - 1;
+                else if (t.queueIndex === idx - 1) t.queueIndex = idx;
+                saveStore();
+                renderQueueUI();
+            });
+
+            card.querySelector(`[data-q-down="${idx}"]`).addEventListener('click', () => {
+                if (idx >= items.length - 1) return;
+                [items[idx], items[idx + 1]] = [items[idx + 1], items[idx]];
+                if (t.queueIndex === idx) t.queueIndex = idx + 1;
+                else if (t.queueIndex === idx + 1) t.queueIndex = idx;
+                saveStore();
+                renderQueueUI();
+            });
+
+            card.querySelector(`[data-q-edit="${idx}"]`).addEventListener('click', () => {
+                const next = window.prompt(`编辑第 ${idx + 1} 条队列内容：`, items[idx]);
+                if (next !== null && next.trim()) {
+                    items[idx] = next.trim();
+                    saveStore();
+                    renderQueueUI();
+                }
+            });
+
+            card.querySelector(`[data-q-del="${idx}"]`).addEventListener('click', () => {
+                items.splice(idx, 1);
+                if (idx < t.queueIndex) t.queueIndex--;
+                ensureValidQueueIndex(t);
+                saveStore();
+                renderQueueUI();
+                updateCtaButtons();
+                if (isRunning && items.length === 0) {
+                    getRuntime(t.id).stopped = true;
+                    checkIfAllStopped();
+                }
+            });
+
+            listEl.appendChild(card);
+        });
     }
 
     function renderPresetSelect() {
@@ -2123,6 +2381,7 @@
         formEl.style.display = 'block';
 
         shadow.getElementById('tg-as-msg').value = t.msg || '';
+        shadow.getElementById('tg-as-queue-input').value = '';
         shadow.getElementById('tg-as-interval').value = t.interval ?? 5;
         shadow.getElementById('tg-as-jitter').value = t.jitter ?? 0;
         shadow.getElementById('tg-as-max-count').value = t.maxCount ?? 0;
@@ -2172,9 +2431,7 @@
         t.ignoreKeywords = shadow.getElementById('tg-as-ignore-kw').value;
         t.autoReplies = shadow.getElementById('tg-as-auto-reply').value;
         t.stopKeywords = shadow.getElementById('tg-as-stop-kw').value;
-        if (t.queueMode) ensureValidQueueIndex(t);
         saveStore();
-        renderQueueUI();
         updateCtaButtons();
     }
 
@@ -2880,7 +3137,7 @@
 
             if (!snap.textOnly || (!isBrandNew && !textChanged)) continue;
 
-            // 3. 保存消息到本地（在停止词和队列切换前判定，避免被提前 return/continue 跳过）
+            // 3. 保存消息到本地
             if (!st.firedSave) {
                 let saveReason = '';
                 if (saveKwLines.length) {
@@ -2911,7 +3168,7 @@
                 return;
             }
 
-            // 5. 逐条队列：命中切换下一条触发词（按气泡 ID 锁定一次）
+            // 5. 逐条队列：命中切换下一条触发词
             if (target.queueMode && nextKwLines.length && !st.firedNext) {
                 const hitNext = nextKwLines.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
                 if (hitNext) {
@@ -2962,7 +3219,11 @@
 
     // 多用户调度引擎
     function getEnabledTargets() {
-        return store.targets.filter(t => t.enabled && (t.msg || '').trim());
+        return store.targets.filter(t => {
+            if (!t.enabled) return false;
+            if (t.queueMode) return getQueueItems(t).length > 0;
+            return !!(t.msg || '').trim();
+        });
     }
 
     function getTotalSentCount() {
@@ -3104,7 +3365,7 @@
         const enabledList = getEnabledTargets();
         if (enabledList.length === 0) {
             updateGlobalStatus(
-                store.targets.length === 0 ? '请先点击 + 添加发送对象' : '暂无已启用且填写了消息的对象',
+                store.targets.length === 0 ? '请先点击 + 添加发送对象' : '暂无已启用且包含消息/队列条目的对象',
                 'error',
                 true
             );
@@ -3203,7 +3464,7 @@
             btn.disabled = enabledCount === 0;
             let label = '开始发送';
             if (store.targets.length === 0) label = '请先添加对象';
-            else if (enabledCount === 0) label = '无已启用对象';
+            else if (enabledCount === 0) label = '无可用对象';
             else if (enabledCount > 1) label = `开始发送 (${enabledCount} 个)`;
             btn.innerHTML = `${ICONS.play} <span>${label}</span>`;
         }
