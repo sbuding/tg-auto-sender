@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Telegram消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      2.6.0
-// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、随机抖动、暂停续发、表情一致自动验证、多步按钮链、正则/条件回复、运行日志、每日签到与一键更新
+// @version      2.8.0
+// @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、多链接逐条队列自动切换/循环、排队消息实时保存到本地文件、&& 组合规则、表情一致验证、运行日志、每日签到与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
 // @match        https://web.telegram.org/a/*
@@ -14,6 +14,7 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_notification
+// @grant        unsafeWindow
 // @connect      api.github.com
 // @connect      raw.githubusercontent.com
 // ==/UserScript==
@@ -24,8 +25,10 @@
     const SCRIPT_RAW_URL = 'https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js';
     const SCRIPT_API_URL = 'https://api.github.com/repos/sbuding/tg-auto-sender/contents/tg-auto-sender.user.js?ref=main';
     const STORAGE_KEY = 'tg_auto_sender_config_v4';
+    const SAVED_RECORDS_KEY = 'tg_auto_sender_saved_v1';
     const LEGACY_LOCAL_KEY = 'tg_auto_sender_config_v3';
     const MAX_LOGS = 120;
+    const MAX_SAVED_RECORDS = 1000;
 
     const EMOJI_TOKEN_RE = /(?:\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
 
@@ -36,6 +39,9 @@
             hash: '',
             enabled: true,
             msg: '',
+            queueMode: false,
+            loopQueue: false,
+            queueIndex: 0,
             interval: 5,
             jitter: 0,
             maxCount: 0,
@@ -43,7 +49,11 @@
             enableRules: true,
             useRegex: false,
             caseSensitive: false,
+            nextItemKeywords: '',
+            saveOnQueueNext: false,
+            saveMsgKeywords: '',
             emojiVerifyKeywords: '',
+            emojiWaitSec: 2.2,
             clickKeywords: '',
             delayKeywords: '',
             delayBuffer: 0.3,
@@ -160,35 +170,50 @@
         };
     })();
 
-    function storageRead() {
+    function gmReadJson(key, fallbackKey = null) {
         try {
             if (typeof GM_getValue === 'function') {
-                const gmRaw = GM_getValue(STORAGE_KEY, null);
+                const gmRaw = GM_getValue(key, null);
                 if (gmRaw) return typeof gmRaw === 'string' ? JSON.parse(gmRaw) : gmRaw;
             }
         } catch (e) {}
         try {
-            const raw = localStorage.getItem(STORAGE_KEY);
+            const raw = localStorage.getItem(key);
             if (raw) return JSON.parse(raw);
         } catch (e) {}
-        try {
-            const legacyRaw = localStorage.getItem(LEGACY_LOCAL_KEY);
-            if (legacyRaw) return JSON.parse(legacyRaw);
-        } catch (e) {}
+        if (fallbackKey) {
+            try {
+                const legacyRaw = localStorage.getItem(fallbackKey);
+                if (legacyRaw) return JSON.parse(legacyRaw);
+            } catch (e) {}
+        }
         return null;
     }
 
-    function saveStore() {
-        const serialized = JSON.stringify(store);
+    function gmWriteJson(key, val) {
+        const serialized = JSON.stringify(val);
         try {
             if (typeof GM_setValue === 'function') {
-                GM_setValue(STORAGE_KEY, serialized);
+                GM_setValue(key, serialized);
                 return;
             }
         } catch (e) {}
         try {
-            localStorage.setItem(STORAGE_KEY, serialized);
+            localStorage.setItem(key, serialized);
         } catch (e) {}
+    }
+
+    function saveStore() {
+        gmWriteJson(STORAGE_KEY, store);
+    }
+
+    function loadSavedRecords() {
+        const data = gmReadJson(SAVED_RECORDS_KEY);
+        return Array.isArray(data) ? data : [];
+    }
+
+    function persistSavedRecords() {
+        gmWriteJson(SAVED_RECORDS_KEY, savedRecords);
     }
 
     function normalizeStore(data) {
@@ -212,9 +237,14 @@
         return merged;
     }
 
-    let store = normalizeStore(storageRead());
+    let store = normalizeStore(gmReadJson(STORAGE_KEY, LEGACY_LOCAL_KEY));
+    let savedRecords = loadSavedRecords();
     let shadow = null;
     let hostEl = null;
+
+    // 本地直写文件句柄（File System Access API）
+    let localFileHandle = null;
+    let fileWriteChain = Promise.resolve();
 
     let isRunning = false;
     let isPaused = false;
@@ -253,6 +283,10 @@
         return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
     }
 
+    function getNowFullTimeStr() {
+        return `${getTodayStr()} ${getNowTimeStr()}`;
+    }
+
     function addLog(msg, level = 'info') {
         logs.push({ time: getNowTimeStr(), msg: String(msg), level });
         if (logs.length > MAX_LOGS) logs.shift();
@@ -282,6 +316,7 @@
                 isCooldown: false,
                 stopped: false,
                 stateType: 'idle',
+                lastSentText: '',
                 msgStateMap: new Map(),
                 clickedKeys: new Set(),
                 chainProgress: new Map()
@@ -292,6 +327,22 @@
 
     function parseLines(str) {
         return (str || '').split('\n').map(s => s.trim()).filter(Boolean);
+    }
+
+    function getQueueItems(target) {
+        return parseLines(target ? target.msg : '');
+    }
+
+    function ensureValidQueueIndex(target) {
+        const items = getQueueItems(target);
+        if (!items.length) {
+            target.queueIndex = 0;
+            return { items, index: 0 };
+        }
+        let idx = parseInt(target.queueIndex, 10);
+        if (isNaN(idx) || idx < 0 || idx >= items.length) idx = 0;
+        target.queueIndex = idx;
+        return { items, index: idx };
     }
 
     function parseAutoReplyLines(str) {
@@ -335,6 +386,23 @@
 
     function matchKeyword(text, pattern, useRegex, caseSensitive) {
         return findMatchRange(text, pattern, useRegex, caseSensitive) !== null;
+    }
+
+    function findRuleMatchRange(text, line, useRegex, caseSensitive) {
+        if (!line) return null;
+        const parts = line.split('&&').map(s => s.trim()).filter(Boolean);
+        if (!parts.length) return null;
+        let lastRange = null;
+        for (const part of parts) {
+            const r = findMatchRange(text, part, useRegex, caseSensitive);
+            if (!r) return null;
+            lastRange = r;
+        }
+        return lastRange;
+    }
+
+    function matchRuleLine(text, line, useRegex, caseSensitive) {
+        return findRuleMatchRange(text, line, useRegex, caseSensitive) !== null;
     }
 
     function normalizeEmoji(str) {
@@ -386,9 +454,116 @@
         return `${(ms / 1000).toFixed(1)}s`;
     }
 
+    function downloadTextFile(filename, content, mimeType = 'text/plain;charset=utf-8') {
+        const blob = new Blob([content], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+    }
+
+    function formatRecordAsTxt(rec) {
+        const lines = [
+            '========================================',
+            `[${rec.time}] ${rec.targetName}`
+        ];
+        if (rec.sentText) lines.push(`发送内容: ${rec.sentText}`);
+        lines.push('消息内容:');
+        lines.push(rec.text || '');
+        if (Array.isArray(rec.links) && rec.links.length) {
+            lines.push(`附带链接: ${rec.links.join(' | ')}`);
+        }
+        lines.push('');
+        return lines.join('\n');
+    }
+
+    function escapeCsvField(val) {
+        const s = String(val == null ? '' : val);
+        return `"${s.replace(/"/g, '""')}"`;
+    }
+
+    async function toggleBindLocalFile() {
+        if (localFileHandle) {
+            localFileHandle = null;
+            updateLocalFileUI();
+            addLog('已解绑本地实时写入文件', 'warn');
+            updateGlobalStatus('已解绑本地文件', currentStateType, true);
+            return;
+        }
+        const picker = (typeof unsafeWindow !== 'undefined' && unsafeWindow.showSaveFilePicker) || window.showSaveFilePicker;
+        if (typeof picker !== 'function') {
+            updateGlobalStatus('当前浏览器不支持直写本地文件，请用导出 TXT/CSV', 'error', true);
+            return;
+        }
+        try {
+            localFileHandle = await picker({
+                suggestedName: `tg-saved-messages-${getTodayStr()}.txt`,
+                types: [{
+                    description: '文本文件 (.txt)',
+                    accept: { 'text/plain': ['.txt'] }
+                }]
+            });
+            updateLocalFileUI();
+            addLog(`已绑定本地文件: ${localFileHandle.name}（命中将实时追加写入）`, 'success');
+            updateGlobalStatus(`已绑定本地文件「${localFileHandle.name}」`, currentStateType, true);
+        } catch (e) {
+            if (e && e.name !== 'AbortError') {
+                addLog(`绑定本地文件失败: ${e.message}`, 'error');
+                updateGlobalStatus('绑定本地文件失败', 'error', true);
+            }
+        }
+    }
+
+    function appendRecordToLocalFile(rec) {
+        if (!localFileHandle) return;
+        const block = formatRecordAsTxt(rec);
+        fileWriteChain = fileWriteChain.then(async () => {
+            if (!localFileHandle) return;
+            const file = await localFileHandle.getFile();
+            const writable = await localFileHandle.createWritable({ keepExistingData: true });
+            await writable.seek(file.size);
+            await writable.write(block);
+            await writable.close();
+        }).catch((err) => {
+            addLog(`写入本地文件失败: ${err.message}`, 'error');
+            localFileHandle = null;
+            updateLocalFileUI();
+        });
+    }
+
+    function saveCapturedMessage(target, rt, snap, reasonLabel) {
+        let sentText = rt.lastSentText || '';
+        if (!sentText && target.queueMode) {
+            const { items, index } = ensureValidQueueIndex(target);
+            if (items.length) sentText = items[index] || '';
+        }
+        const rec = {
+            id: 'r_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+            time: getNowFullTimeStr(),
+            targetName: target.name,
+            sentText,
+            text: snap.textOnly,
+            links: snap.bodyLinks || []
+        };
+        savedRecords.unshift(rec);
+        if (savedRecords.length > MAX_SAVED_RECORDS) {
+            savedRecords.length = MAX_SAVED_RECORDS;
+        }
+        persistSavedRecords();
+        renderSavedRecords();
+        appendRecordToLocalFile(rec);
+        const dest = localFileHandle ? `并写入 ${localFileHandle.name}` : '已存记录库';
+        addLog(`[${target.name}] 保存回执（${reasonLabel}），${dest}`, 'success');
+    }
+
     const ICONS = {
         sun: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
         moon: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
+        save: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>`,
         sliders: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/></svg>`,
         log: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>`,
         settings: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
@@ -433,6 +608,8 @@
             --warning: #f59e0b;
             --purple: #8b5cf6;
             --cyan: #0891b2;
+            --pink: #db2777;
+            --teal: #0d9488;
             --scroll-thumb: rgba(15, 23, 42, 0.18);
             --pill-bg: rgba(255, 255, 255, 0.84);
             color: var(--text-primary);
@@ -460,12 +637,14 @@
             --warning: #fbbf24;
             --purple: #a78bfa;
             --cyan: #22d3ee;
+            --pink: #f472b6;
+            --teal: #2dd4bf;
             --scroll-thumb: rgba(255, 255, 255, 0.2);
             --pill-bg: rgba(18, 20, 26, 0.86);
         }
 
         .panel {
-            width: 344px;
+            width: 348px;
             background: var(--glass-bg);
             backdrop-filter: blur(28px) saturate(190%);
             -webkit-backdrop-filter: blur(28px) saturate(190%);
@@ -534,12 +713,19 @@
         }
         .icon-btn:hover { background: var(--surface-hover); border-color: var(--surface-border); color: var(--text-primary); }
         .icon-btn.active { background: var(--accent-glow); color: var(--accent); }
+        .icon-btn.file-bound { color: var(--success); }
         .update-dot {
             display: none; position: absolute; top: 3px; right: 3px;
             width: 6px; height: 6px; border-radius: 50%; background: var(--danger);
             box-shadow: 0 0 0 1.5px var(--option-bg);
         }
         .icon-btn.has-update .update-dot { display: block; }
+        .save-count-dot {
+            display: none; position: absolute; top: 1px; right: 1px;
+            width: 6px; height: 6px; border-radius: 50%; background: var(--success);
+            box-shadow: 0 0 0 1.5px var(--option-bg);
+        }
+        .icon-btn.has-saved .save-count-dot { display: block; }
 
         .segmented {
             display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
@@ -630,15 +816,67 @@
         }
         textarea::placeholder, input::placeholder { color: var(--text-muted); }
 
-        textarea::-webkit-scrollbar, .drawer::-webkit-scrollbar, .checkin-list::-webkit-scrollbar, .log-list::-webkit-scrollbar { width: 5px; }
-        textarea::-webkit-scrollbar-track, .drawer::-webkit-scrollbar-track, .checkin-list::-webkit-scrollbar-track, .log-list::-webkit-scrollbar-track { background: transparent; }
-        textarea::-webkit-scrollbar-thumb, .drawer::-webkit-scrollbar-thumb, .checkin-list::-webkit-scrollbar-thumb, .log-list::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
+        textarea::-webkit-scrollbar, .drawer::-webkit-scrollbar, .checkin-list::-webkit-scrollbar, .log-list::-webkit-scrollbar, .saved-list::-webkit-scrollbar { width: 5px; }
+        textarea::-webkit-scrollbar-track, .drawer::-webkit-scrollbar-track, .checkin-list::-webkit-scrollbar-track, .log-list::-webkit-scrollbar-track, .saved-list::-webkit-scrollbar-track { background: transparent; }
+        textarea::-webkit-scrollbar-thumb, .drawer::-webkit-scrollbar-thumb, .checkin-list::-webkit-scrollbar-thumb, .log-list::-webkit-scrollbar-thumb, .saved-list::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
 
         .main-textarea {
             width: 100%; min-height: 60px; padding: 8px 10px;
             font-size: 12.5px; line-height: 1.45; resize: vertical;
-            margin-bottom: 8px; display: block; border-radius: 12px;
+            margin-bottom: 7px; display: block; border-radius: 12px;
         }
+
+        .queue-strip {
+            background: var(--surface-bg);
+            border: 1px solid var(--surface-border);
+            border-radius: 12px;
+            padding: 6px 8px;
+            margin-bottom: 8px;
+        }
+        .queue-strip-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+        .queue-toggle-wrap {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .queue-controls {
+            display: none;
+            align-items: center;
+            gap: 4px;
+        }
+        .queue-controls.show { display: flex; }
+        .queue-badge {
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 999px;
+            background: var(--accent-glow);
+            color: var(--accent);
+            white-space: nowrap;
+        }
+        .queue-preview {
+            display: none;
+            margin-top: 5px;
+            padding-top: 4px;
+            border-top: 1px dashed var(--surface-border);
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 10px;
+            color: var(--text-muted);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .queue-preview.show { display: block; }
 
         .bento-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 8px; }
         .bento-card {
@@ -667,28 +905,31 @@
         .drawer {
             display: none; background: var(--surface-bg); border: 1px solid var(--surface-border);
             border-radius: 13px; padding: 9px; margin-bottom: 8px;
-            max-height: 260px; overflow-y: auto;
+            max-height: 270px; overflow-y: auto;
         }
         .drawer.open { display: block; }
         .drawer-title {
             display: flex; align-items: center; justify-content: space-between;
             font-size: 11.5px; font-weight: 700; color: var(--text-primary);
-            margin-bottom: 7px;
+            margin-bottom: 7px; gap: 6px;
         }
 
         .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 8px; }
         .mini-btn {
             border: 1px solid var(--surface-border); background: var(--option-bg); color: var(--text-secondary);
-            font-family: inherit; font-size: 11px; font-weight: 600;
-            padding: 3px 7px; border-radius: 7px; cursor: pointer; transition: all 0.15s ease;
+            font-family: inherit; font-size: 10.5px; font-weight: 600;
+            padding: 2.5px 6px; border-radius: 7px; cursor: pointer; transition: all 0.15s ease;
         }
         .mini-btn:hover { border-color: var(--accent); color: var(--accent); }
         .mini-btn.danger:hover { border-color: var(--danger); color: var(--danger); }
         .mini-btn.active { background: var(--accent-glow); border-color: var(--accent); color: var(--accent); }
+        .mini-btn.bound { background: rgba(16, 185, 129, 0.16); border-color: var(--success); color: var(--success); }
 
         .rule-group { margin-bottom: 8px; }
         .rule-group:last-child { margin-bottom: 0; }
-        .rule-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 3px; font-size: 11px; font-weight: 600; }
+        .rule-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 3px; font-size: 11px; font-weight: 600; gap: 4px; }
+        .tag-pink { color: var(--pink); }
+        .tag-teal { color: var(--teal); }
         .tag-cyan { color: var(--cyan); }
         .tag-blue { color: var(--accent); }
         .tag-amber { color: var(--warning); }
@@ -706,6 +947,33 @@
             text-align: center; font-size: 11.5px; line-height: 1.5; color: var(--text-muted);
             padding: 15px 10px; background: var(--surface-bg); border: 1px solid var(--surface-border);
             border-radius: 12px;
+        }
+
+        /* 本地保存记录列表 */
+        .file-status-line {
+            font-size: 10.5px; color: var(--text-muted); margin-bottom: 6px;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .file-status-line.active { color: var(--success); font-weight: 600; }
+        .saved-list {
+            max-height: 160px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px;
+            user-select: text;
+        }
+        .saved-card {
+            background: var(--option-bg); border: 1px solid var(--surface-border);
+            border-radius: 9px; padding: 6px 7px; font-size: 10.5px; line-height: 1.4;
+        }
+        .saved-card-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 4px;
+            color: var(--text-muted); font-size: 10px; margin-bottom: 3px;
+        }
+        .saved-card-body {
+            color: var(--text-primary); white-space: pre-wrap; word-break: break-word;
+            max-height: 68px; overflow-y: auto;
+        }
+        .saved-card-meta {
+            margin-top: 3px; font-size: 10px; color: var(--accent);
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
 
         .checkin-add-btn {
@@ -790,7 +1058,7 @@
     function createUI() {
         if (document.getElementById('tg-auto-sender-host')) return;
 
-        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.6.0';
+        const currentVer = (typeof GM_info !== 'undefined' && GM_info.script) ? GM_info.script.version : '2.8.0';
 
         hostEl = document.createElement('div');
         hostEl.id = 'tg-auto-sender-host';
@@ -827,6 +1095,7 @@
                         </div>
                         <div class="actions">
                             <button class="icon-btn" id="tg-as-theme-btn" type="button" title="切换深/浅液态玻璃">${store.theme === 'dark' ? ICONS.sun : ICONS.moon}</button>
+                            <button class="icon-btn" id="tg-as-saved-btn" type="button" title="本地保存记录与实时写入">${ICONS.save}<span class="save-count-dot"></span></button>
                             <button class="icon-btn" id="tg-as-log-btn" type="button" title="运行日志">${ICONS.log}</button>
                             <button class="icon-btn" id="tg-as-settings-btn" type="button" title="全局设置与备份">${ICONS.settings}</button>
                             <button class="icon-btn" id="tg-as-update-btn" type="button" title="检查更新">${ICONS.refresh}<span class="update-dot"></span></button>
@@ -834,6 +1103,23 @@
                         </div>
                     </div>
 
+                    <!-- 本地保存记录抽屉 -->
+                    <div class="drawer" id="tg-as-saved-drawer">
+                        <div class="drawer-title">
+                            <span id="tg-as-saved-title">本地保存记录 (0)</span>
+                            <button class="mini-btn" id="tg-as-bind-file-btn" type="button" title="选择电脑本地 .txt 文件，命中消息自动实时追加写入">绑定本地文件</button>
+                        </div>
+                        <div class="file-status-line" id="tg-as-file-status">未绑定本地文件（记录仍会自动持久化，可随时导出）</div>
+                        <div class="chip-row" style="margin-bottom: 6px;">
+                            <button class="mini-btn" id="tg-as-saved-txt" type="button">导出 TXT</button>
+                            <button class="mini-btn" id="tg-as-saved-csv" type="button">导出 CSV</button>
+                            <button class="mini-btn" id="tg-as-saved-copy" type="button">复制全部</button>
+                            <button class="mini-btn danger" id="tg-as-saved-clear" type="button">清空</button>
+                        </div>
+                        <div class="saved-list" id="tg-as-saved-list"></div>
+                    </div>
+
+                    <!-- 全局设置与备份抽屉 -->
                     <div class="drawer" id="tg-as-settings-drawer">
                         <div class="drawer-title">
                             <span>全局设置与备份</span>
@@ -855,6 +1141,7 @@
                         <div class="setting-hint">快捷键：<b>Alt+S</b> 开始/停止，<b>Alt+P</b> 暂停/继续。数据已存入油猴跨端存储。</div>
                     </div>
 
+                    <!-- 运行日志抽屉 -->
                     <div class="drawer" id="tg-as-log-drawer">
                         <div class="drawer-title">
                             <span>运行日志</span>
@@ -898,6 +1185,25 @@
                             </div>
 
                             <textarea class="main-textarea" id="tg-as-msg" rows="3" placeholder="输入定时发送的消息（支持多行）..."></textarea>
+
+                            <!-- 逐条队列模式控制栏 -->
+                            <div class="queue-strip">
+                                <div class="queue-strip-top">
+                                    <label class="queue-toggle-wrap" title="开启后每行作为一条独立链接/消息，命中切换触发词后自动切到下一条">
+                                        <span>逐条队列</span>
+                                        <button class="switch" id="tg-as-queue-mode" type="button" role="switch" aria-checked="false" style="transform:scale(0.86); transform-origin:left center;">
+                                            <span class="switch-thumb"></span>
+                                        </button>
+                                    </label>
+                                    <div class="queue-controls" id="tg-as-queue-controls">
+                                        <span class="queue-badge" id="tg-as-queue-progress">0/0</span>
+                                        <button class="mini-btn" id="tg-as-queue-loop" type="button" title="全部排队完成后是否自动回到第1条循环">循环</button>
+                                        <button class="mini-btn" id="tg-as-queue-next" type="button" title="手动切到下一条">下条</button>
+                                        <button class="mini-btn" id="tg-as-queue-reset" type="button" title="重置回到第1条">重置</button>
+                                    </div>
+                                </div>
+                                <div class="queue-preview" id="tg-as-queue-preview"></div>
+                            </div>
 
                             <div class="bento-row">
                                 <div class="bento-card">
@@ -947,9 +1253,28 @@
 
                                 <div class="rule-group">
                                     <div class="rule-header">
+                                        <span class="tag-pink">队列切换下一条触发词（支持 A &amp;&amp; B）</span>
+                                    </div>
+                                    <textarea class="rule-textarea" id="tg-as-next-kw" rows="2" placeholder="留空不启用，如：排队中 &amp;&amp; 预冻结"></textarea>
+                                </div>
+
+                                <div class="rule-group">
+                                    <div class="rule-header">
+                                        <span class="tag-teal">保存消息到本地触发词（支持 A &amp;&amp; B）</span>
+                                        <button class="mini-btn" id="tg-as-save-on-next" type="button" title="开启后命中队列切换词时同步保存该条消息">切队列同步存</button>
+                                    </div>
+                                    <textarea class="rule-textarea" id="tg-as-save-kw" rows="2" placeholder="留空不启用，如：排队中 &amp;&amp; 预冻结"></textarea>
+                                </div>
+
+                                <div class="rule-group">
+                                    <div class="rule-header">
                                         <span class="tag-cyan">表情/图标验证触发词（自动点一致表情）</span>
                                     </div>
                                     <textarea class="rule-textarea" id="tg-as-emoji-kw" rows="2" placeholder="留空不启用，如：一致的图标以继续"></textarea>
+                                    <div class="buffer-row">
+                                        <span>点击后暂缓重发 (秒，0=不暂缓)</span>
+                                        <input class="num-input" id="tg-as-emoji-wait" type="number" min="0" step="0.1" style="width:54px;">
+                                    </div>
                                 </div>
 
                                 <div class="rule-group">
@@ -1044,6 +1369,8 @@
         renderPresetSelect();
         loadActiveTargetToForm();
         renderCheckinList();
+        renderSavedRecords();
+        updateLocalFileUI();
         applyCollapsedState(!!store.collapsed);
         updateCtaButtons();
         bindEvents();
@@ -1062,6 +1389,65 @@
             rootEl.setAttribute('data-theme', store.theme);
             themeBtn.innerHTML = store.theme === 'dark' ? ICONS.sun : ICONS.moon;
             saveStore();
+        });
+
+        // 本地保存记录抽屉
+        const savedBtn = shadow.getElementById('tg-as-saved-btn');
+        const savedDrawer = shadow.getElementById('tg-as-saved-drawer');
+        savedBtn.addEventListener('click', () => {
+            const open = savedDrawer.classList.toggle('open');
+            savedBtn.classList.toggle('active', open);
+            if (open) renderSavedRecords();
+        });
+
+        shadow.getElementById('tg-as-bind-file-btn').addEventListener('click', toggleBindLocalFile);
+
+        shadow.getElementById('tg-as-saved-txt').addEventListener('click', () => {
+            if (!savedRecords.length) {
+                updateGlobalStatus('暂无可导出的保存记录', 'error', true);
+                return;
+            }
+            const content = [...savedRecords].reverse().map(formatRecordAsTxt).join('\n');
+            downloadTextFile(`tg-saved-messages-${getTodayStr()}.txt`, content, 'text/plain;charset=utf-8');
+            addLog(`已导出 ${savedRecords.length} 条记录 (TXT)`, 'success');
+        });
+
+        shadow.getElementById('tg-as-saved-csv').addEventListener('click', () => {
+            if (!savedRecords.length) {
+                updateGlobalStatus('暂无可导出的保存记录', 'error', true);
+                return;
+            }
+            const header = ['时间', '对象', '发送内容', '收到消息', '附带链接'].map(escapeCsvField).join(',');
+            const rows = [...savedRecords].reverse().map(r => [
+                r.time,
+                r.targetName,
+                r.sentText || '',
+                r.text || '',
+                (r.links || []).join(' | ')
+            ].map(escapeCsvField).join(','));
+            const csv = '\uFEFF' + [header, ...rows].join('\r\n');
+            downloadTextFile(`tg-saved-messages-${getTodayStr()}.csv`, csv, 'text/csv;charset=utf-8');
+            addLog(`已导出 ${savedRecords.length} 条记录 (CSV)`, 'success');
+        });
+
+        shadow.getElementById('tg-as-saved-copy').addEventListener('click', async () => {
+            if (!savedRecords.length) return;
+            const content = [...savedRecords].reverse().map(formatRecordAsTxt).join('\n');
+            try {
+                await navigator.clipboard.writeText(content);
+                updateGlobalStatus(`已复制 ${savedRecords.length} 条保存记录`, 'idle', true);
+            } catch (e) {
+                updateGlobalStatus('复制失败，请直接使用导出 TXT', 'error', true);
+            }
+        });
+
+        shadow.getElementById('tg-as-saved-clear').addEventListener('click', () => {
+            if (!savedRecords.length) return;
+            if (!window.confirm(`确定清空已保存的 ${savedRecords.length} 条消息记录吗？（已写入本地硬盘文件的内容不受影响）`)) return;
+            savedRecords = [];
+            persistSavedRecords();
+            renderSavedRecords();
+            addLog('已清空内置保存记录库', 'warn');
         });
 
         const logBtn = shadow.getElementById('tg-as-log-btn');
@@ -1191,10 +1577,61 @@
             }
         });
 
+        shadow.getElementById('tg-as-queue-mode').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            t.queueMode = !t.queueMode;
+            ensureValidQueueIndex(t);
+            saveStore();
+            renderQueueUI();
+            updateCtaButtons();
+        });
+
+        shadow.getElementById('tg-as-queue-loop').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            t.loopQueue = !t.loopQueue;
+            saveStore();
+            renderQueueUI();
+        });
+
+        shadow.getElementById('tg-as-queue-next').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            const { items, index } = ensureValidQueueIndex(t);
+            if (!items.length) return;
+            t.queueIndex = (index + 1) % items.length;
+            saveStore();
+            renderQueueUI();
+            const rt = getRuntime(t.id);
+            rt.chainProgress.clear();
+            if (isRunning && !rt.isCooldown) rt.nextRunAt = Math.min(rt.nextRunAt, Date.now() + 600);
+            addLog(`[${t.name}] 手动切至第 ${t.queueIndex + 1}/${items.length} 条`);
+        });
+
+        shadow.getElementById('tg-as-queue-reset').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            t.queueIndex = 0;
+            saveStore();
+            renderQueueUI();
+            const rt = getRuntime(t.id);
+            rt.chainProgress.clear();
+            addLog(`[${t.name}] 队列进度已重置为第 1 条`);
+        });
+
+        shadow.getElementById('tg-as-save-on-next').addEventListener('click', () => {
+            const t = getActiveTarget();
+            if (!t) return;
+            t.saveOnQueueNext = !t.saveOnQueueNext;
+            shadow.getElementById('tg-as-save-on-next').classList.toggle('active', t.saveOnQueueNext);
+            saveStore();
+        });
+
         [
             'tg-as-msg', 'tg-as-interval', 'tg-as-jitter', 'tg-as-max-count', 'tg-as-max-dur',
-            'tg-as-emoji-kw', 'tg-as-click-kw', 'tg-as-delay-kw', 'tg-as-delay-buf',
-            'tg-as-ignore-kw', 'tg-as-auto-reply', 'tg-as-stop-kw'
+            'tg-as-next-kw', 'tg-as-save-kw', 'tg-as-emoji-kw', 'tg-as-emoji-wait', 'tg-as-click-kw',
+            'tg-as-delay-kw', 'tg-as-delay-buf', 'tg-as-ignore-kw', 'tg-as-auto-reply', 'tg-as-stop-kw'
         ].forEach(id => {
             const el = shadow.getElementById(id);
             el.addEventListener('change', syncFormToActiveTarget);
@@ -1251,7 +1688,11 @@
             syncFormToActiveTarget();
             store.targets.forEach(t => {
                 if (t.id === src.id) return;
+                t.nextItemKeywords = src.nextItemKeywords;
+                t.saveOnQueueNext = src.saveOnQueueNext;
+                t.saveMsgKeywords = src.saveMsgKeywords;
                 t.emojiVerifyKeywords = src.emojiVerifyKeywords;
+                t.emojiWaitSec = src.emojiWaitSec;
                 t.clickKeywords = src.clickKeywords;
                 t.delayKeywords = src.delayKeywords;
                 t.delayBuffer = src.delayBuffer;
@@ -1276,7 +1717,11 @@
                 id: 'p_' + Date.now(),
                 name: name.trim().slice(0, 20),
                 rules: {
+                    nextItemKeywords: src.nextItemKeywords,
+                    saveOnQueueNext: src.saveOnQueueNext,
+                    saveMsgKeywords: src.saveMsgKeywords,
                     emojiVerifyKeywords: src.emojiVerifyKeywords,
+                    emojiWaitSec: src.emojiWaitSec,
                     clickKeywords: src.clickKeywords,
                     delayKeywords: src.delayKeywords,
                     delayBuffer: src.delayBuffer,
@@ -1417,6 +1862,67 @@
         if (tab === 'checkin') renderCheckinList();
     }
 
+    function updateLocalFileUI() {
+        if (!shadow) return;
+        const bindBtn = shadow.getElementById('tg-as-bind-file-btn');
+        const statusEl = shadow.getElementById('tg-as-file-status');
+        const headerBtn = shadow.getElementById('tg-as-saved-btn');
+        if (localFileHandle) {
+            bindBtn.textContent = '解绑本地文件';
+            bindBtn.classList.add('bound');
+            statusEl.textContent = `实时追加写入：${localFileHandle.name}`;
+            statusEl.classList.add('active');
+            headerBtn.classList.add('file-bound');
+        } else {
+            bindBtn.textContent = '绑定本地文件';
+            bindBtn.classList.remove('bound');
+            statusEl.textContent = '未绑定本地文件（记录仍会自动持久化，可随时导出）';
+            statusEl.classList.remove('active');
+            headerBtn.classList.remove('file-bound');
+        }
+    }
+
+    function renderSavedRecords() {
+        if (!shadow) return;
+        const titleEl = shadow.getElementById('tg-as-saved-title');
+        const listEl = shadow.getElementById('tg-as-saved-list');
+        const headerBtn = shadow.getElementById('tg-as-saved-btn');
+        titleEl.textContent = `本地保存记录 (${savedRecords.length})`;
+        headerBtn.classList.toggle('has-saved', savedRecords.length > 0);
+
+        if (!savedRecords.length) {
+            listEl.innerHTML = `<div class="log-item" style="opacity:0.6;">暂无保存记录</div>`;
+            return;
+        }
+
+        listEl.innerHTML = '';
+        savedRecords.slice(0, 50).forEach(rec => {
+            const card = document.createElement('div');
+            card.className = 'saved-card';
+            const linkLine = (rec.links && rec.links.length)
+                ? `<div class="saved-card-meta" title="${escapeHtml(rec.links.join(' | '))}">附带链接: ${escapeHtml(rec.links[0])}</div>`
+                : '';
+            const sentLine = rec.sentText
+                ? `<div class="saved-card-meta" style="color:var(--text-muted);" title="${escapeHtml(rec.sentText)}">发: ${escapeHtml(rec.sentText)}</div>`
+                : '';
+            card.innerHTML = `
+                <div class="saved-card-head">
+                    <span>${escapeHtml(rec.time)} · ${escapeHtml(rec.targetName)}</span>
+                    <button class="icon-btn" data-del-rec="${rec.id}" type="button" title="删除此条" style="width:18px; height:18px;">${ICONS.trash}</button>
+                </div>
+                <div class="saved-card-body">${escapeHtml(rec.text)}</div>
+                ${sentLine}
+                ${linkLine}
+            `;
+            card.querySelector(`[data-del-rec="${rec.id}"]`).addEventListener('click', () => {
+                savedRecords = savedRecords.filter(r => r.id !== rec.id);
+                persistSavedRecords();
+                renderSavedRecords();
+            });
+            listEl.appendChild(card);
+        });
+    }
+
     function renderTargetSelect() {
         if (!shadow) return;
         const selectEl = shadow.getElementById('tg-as-target-select');
@@ -1447,6 +1953,40 @@
             if (t.id === store.activeTargetId) opt.selected = true;
             selectEl.appendChild(opt);
         });
+    }
+
+    function renderQueueUI() {
+        if (!shadow) return;
+        const t = getActiveTarget();
+        if (!t) return;
+
+        const modeSwitch = shadow.getElementById('tg-as-queue-mode');
+        const controls = shadow.getElementById('tg-as-queue-controls');
+        const progressEl = shadow.getElementById('tg-as-queue-progress');
+        const loopBtn = shadow.getElementById('tg-as-queue-loop');
+        const previewEl = shadow.getElementById('tg-as-queue-preview');
+        const msgEl = shadow.getElementById('tg-as-msg');
+
+        modeSwitch.setAttribute('aria-checked', t.queueMode ? 'true' : 'false');
+        controls.classList.toggle('show', !!t.queueMode);
+        loopBtn.classList.toggle('active', !!t.loopQueue);
+
+        if (t.queueMode) {
+            msgEl.placeholder = '每行粘贴一条链接/消息，命中「切换触发词」后自动切下一条...';
+            const { items, index } = ensureValidQueueIndex(t);
+            progressEl.textContent = items.length ? `${index + 1}/${items.length}` : '0/0';
+            if (items.length) {
+                previewEl.textContent = `当前 #${index + 1}: ${items[index]}`;
+                previewEl.title = items[index];
+                previewEl.classList.add('show');
+            } else {
+                previewEl.textContent = '';
+                previewEl.classList.remove('show');
+            }
+        } else {
+            msgEl.placeholder = '输入定时发送的消息（支持多行）...';
+            previewEl.classList.remove('show');
+        }
     }
 
     function renderPresetSelect() {
@@ -1587,7 +2127,11 @@
         shadow.getElementById('tg-as-jitter').value = t.jitter ?? 0;
         shadow.getElementById('tg-as-max-count').value = t.maxCount ?? 0;
         shadow.getElementById('tg-as-max-dur').value = t.maxDurationMin ?? 0;
+        shadow.getElementById('tg-as-next-kw').value = t.nextItemKeywords || '';
+        shadow.getElementById('tg-as-save-kw').value = t.saveMsgKeywords || '';
+        shadow.getElementById('tg-as-save-on-next').classList.toggle('active', !!t.saveOnQueueNext);
         shadow.getElementById('tg-as-emoji-kw').value = t.emojiVerifyKeywords || '';
+        shadow.getElementById('tg-as-emoji-wait').value = t.emojiWaitSec ?? 2.2;
         shadow.getElementById('tg-as-click-kw').value = t.clickKeywords || '';
         shadow.getElementById('tg-as-delay-kw').value = t.delayKeywords || '';
         shadow.getElementById('tg-as-delay-buf').value = t.delayBuffer ?? 0.3;
@@ -1599,6 +2143,7 @@
         shadow.getElementById('tg-as-opt-regex').classList.toggle('active', !!t.useRegex);
         shadow.getElementById('tg-as-opt-case').classList.toggle('active', !!t.caseSensitive);
         shadow.getElementById('tg-as-target-hash').textContent = t.hash || '未绑定聊天';
+        renderQueueUI();
         updateMismatchBadge();
     }
 
@@ -1615,7 +2160,11 @@
         t.maxCount = (!isNaN(mc) && mc >= 0) ? mc : 0;
         const md = parseFloat(shadow.getElementById('tg-as-max-dur').value);
         t.maxDurationMin = (!isNaN(md) && md >= 0) ? md : 0;
+        t.nextItemKeywords = shadow.getElementById('tg-as-next-kw').value;
+        t.saveMsgKeywords = shadow.getElementById('tg-as-save-kw').value;
         t.emojiVerifyKeywords = shadow.getElementById('tg-as-emoji-kw').value;
+        const ew = parseFloat(shadow.getElementById('tg-as-emoji-wait').value);
+        t.emojiWaitSec = (!isNaN(ew) && ew >= 0) ? ew : 2.2;
         t.clickKeywords = shadow.getElementById('tg-as-click-kw').value;
         t.delayKeywords = shadow.getElementById('tg-as-delay-kw').value;
         const buf = parseFloat(shadow.getElementById('tg-as-delay-buf').value);
@@ -1623,21 +2172,15 @@
         t.ignoreKeywords = shadow.getElementById('tg-as-ignore-kw').value;
         t.autoReplies = shadow.getElementById('tg-as-auto-reply').value;
         t.stopKeywords = shadow.getElementById('tg-as-stop-kw').value;
+        if (t.queueMode) ensureValidQueueIndex(t);
         saveStore();
+        renderQueueUI();
         updateCtaButtons();
     }
 
     function exportConfig() {
         const payload = JSON.stringify(store, null, 2);
-        const blob = new Blob([payload], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `tg-assistant-config-${getTodayStr()}.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        downloadTextFile(`tg-assistant-config-${getTodayStr()}.json`, payload, 'application/json');
         addLog('已导出配置文件 JSON', 'success');
     }
 
@@ -1722,7 +2265,7 @@
         });
     }
 
-    // Telegram DOM 工具（兼容 <img> 表情与原生表情）
+    // Telegram DOM 工具
     function getInputBox() {
         return document.querySelector('.input-message-input[contenteditable="true"]') ||
                document.querySelector('#editable-message-text');
@@ -1806,16 +2349,33 @@
         return ids;
     }
 
+    function extractBodyLinks(root) {
+        if (!root) return [];
+        const SKIP_SELECTOR = '.reply-markup, .InlineButtons, .time, .MessageMeta, .reactions-container, reactions-element, .Reactions';
+        const anchors = root.querySelectorAll('a[href]');
+        const urls = [];
+        for (const a of anchors) {
+            if (a.closest && a.closest(SKIP_SELECTOR)) continue;
+            const href = (a.getAttribute('href') || '').trim();
+            if (href && /^(https?|tg):\/\//i.test(href) && !urls.includes(href)) {
+                urls.push(href);
+            }
+        }
+        return urls;
+    }
+
     function getBubbleSnapshot(el) {
         const buttons = getBubbleButtons(el);
         const btnTexts = buttons.map(b => extractNodeTextWithEmojis(b, false));
         const btnDocIds = buttons.map(b => extractCustomEmojiDocIds(b, false));
         const buttonsSig = btnTexts.join('||');
         const msgBodyEl = el.querySelector('.message, .text-content');
-        const textOnly = extractNodeTextWithEmojis(msgBodyEl || el, true);
-        const bodyDocIds = extractCustomEmojiDocIds(msgBodyEl || el, true);
+        const bodyRoot = msgBodyEl || el;
+        const textOnly = extractNodeTextWithEmojis(bodyRoot, true);
+        const bodyDocIds = extractCustomEmojiDocIds(bodyRoot, true);
+        const bodyLinks = extractBodyLinks(bodyRoot);
         const fullText = [textOnly, buttonsSig].filter(Boolean).join('\n');
-        return { textOnly, fullText, buttons, btnTexts, btnDocIds, bodyDocIds, buttonsSig };
+        return { textOnly, fullText, buttons, btnTexts, btnDocIds, bodyDocIds, bodyLinks, buttonsSig };
     }
 
     function markCurrentChatSeenFor(target) {
@@ -1828,6 +2388,9 @@
                 buttonsSig: snap.buttonsSig,
                 firedDelaySig: snap.textOnly,
                 firedStopSig: snap.textOnly,
+                firedNext: true,
+                firedSave: true,
+                lastEmojiSig: '',
                 firedReplies: new Set(parseAutoReplyLines(target.autoReplies).map(r => r.raw))
             });
         });
@@ -1930,21 +2493,21 @@
     }
 
     // 表情/图标一致验证匹配
-    function tryAutoEmojiVerify(snap, target, rt, bubbleId, emojiKwLines, useRegex, caseSens) {
+    function tryAutoEmojiVerify(snap, target, rt, st, emojiKwLines, useRegex, caseSens) {
         if (!emojiKwLines.length || !snap.buttons.length || !snap.textOnly) return false;
 
-        const dedupKey = `${bubbleId}::emoji::${snap.buttonsSig}`;
-        if (rt.clickedKeys.has(dedupKey)) return false;
-
         let matchRange = null;
-        for (const kw of emojiKwLines) {
-            const r = findMatchRange(snap.textOnly, kw, useRegex, caseSens);
+        for (const line of emojiKwLines) {
+            const r = findRuleMatchRange(snap.textOnly, line, useRegex, caseSens);
             if (r) {
                 matchRange = r;
                 break;
             }
         }
-        if (!matchRange) return false;
+        if (!matchRange) {
+            st.lastEmojiSig = '';
+            return false;
+        }
 
         const btnInfos = snap.buttons.map((btn, idx) => {
             const rawText = snap.btnTexts[idx] || '';
@@ -1969,17 +2532,14 @@
             return null;
         };
 
-        // 1. 优先取触发词之后出现的表情
         const afterText = snap.textOnly.slice(matchRange.end);
         let picked = pickBtnByEmoji(extractEmojis(afterText));
 
-        // 2. 若触发词后没有匹配，回退到触发词之前离触发词最近的表情
         if (!picked) {
             const beforeText = snap.textOnly.slice(0, matchRange.start);
             picked = pickBtnByEmoji(extractEmojis(beforeText).reverse());
         }
 
-        // 3. 兜底：若触发词后是极短非标准符号，直接比对纯文本按钮
         if (!picked) {
             const shortToken = afterText.replace(/^[\s:：\-–—]+/, '').split(/\s+/)[0] || '';
             if (shortToken && shortToken.length <= 6) {
@@ -1988,7 +2548,6 @@
             }
         }
 
-        // 4. 兜底：匹配 Telegram 自定义表情 data-doc-id
         if (!picked && snap.bodyDocIds.length) {
             for (const docId of [...snap.bodyDocIds].reverse()) {
                 const hit = btnInfos.find(b => b.docIds.includes(docId));
@@ -2001,7 +2560,16 @@
 
         if (!picked) return false;
 
-        rt.clickedKeys.add(dedupKey);
+        const emojiSig = `${picked.label}::${snap.buttonsSig}`;
+        if (st.lastEmojiSig === emojiSig) return false;
+        st.lastEmojiSig = emojiSig;
+
+        const waitSec = parseFloat(target.emojiWaitSec);
+        const waitMs = (!isNaN(waitSec) && waitSec >= 0) ? Math.round(waitSec * 1000) : 2200;
+        if (waitMs > 0 && rt.nextRunAt < Date.now() + waitMs) {
+            rt.nextRunAt = Date.now() + waitMs;
+        }
+
         setTimeout(() => {
             picked.btn.click();
             addLog(`[${target.name}] 表情验证自动点击「${picked.label}」`, 'success');
@@ -2174,6 +2742,53 @@
         }
     }
 
+    // 推进到队列下一条
+    function advanceTargetQueue(target, rt, hitKw) {
+        const { items, index } = ensureValidQueueIndex(target);
+        if (!items.length) return false;
+
+        rt.chainProgress.clear();
+        const doneNum = index + 1;
+
+        if (index + 1 < items.length) {
+            target.queueIndex = index + 1;
+            saveStore();
+            if (getActiveTarget()?.id === target.id) renderQueueUI();
+            if (!rt.isCooldown) {
+                rt.nextRunAt = Date.now() + Math.min(calcNextIntervalMs(target), 1500);
+            }
+            const msg = `[${target.name}] 第 ${doneNum}/${items.length} 条命中「${hitKw}」，切至第 ${target.queueIndex + 1} 条`;
+            addLog(msg, 'success');
+            updateGlobalStatus(msg, 'running', true);
+            return false;
+        }
+
+        if (target.loopQueue) {
+            target.queueIndex = 0;
+            saveStore();
+            if (getActiveTarget()?.id === target.id) renderQueueUI();
+            if (!rt.isCooldown) {
+                rt.nextRunAt = Date.now() + Math.min(calcNextIntervalMs(target), 1500);
+            }
+            const msg = `[${target.name}] 全部 ${items.length} 条已排队，循环回到第 1 条`;
+            addLog(msg, 'success');
+            updateGlobalStatus(msg, 'running', true);
+            return false;
+        }
+
+        target.queueIndex = 0;
+        saveStore();
+        if (getActiveTarget()?.id === target.id) renderQueueUI();
+        rt.stopped = true;
+        rt.stateType = 'idle';
+        const msg = `[${target.name}] 队列全部 ${items.length} 条已排队完成，已停止`;
+        addLog(msg, 'success');
+        updateGlobalStatus(msg, 'idle', true);
+        sendNotification('Telegram消息助手 - 队列完成', msg);
+        checkIfAllStopped();
+        return true;
+    }
+
     // 回复规则检测
     function checkRepliesForTarget(target) {
         if (!isRunning || isPaused || !target.enableRules) return;
@@ -2184,6 +2799,8 @@
 
         const useRegex = !!target.useRegex;
         const caseSens = !!target.caseSensitive;
+        const nextKwLines = parseLines(target.nextItemKeywords);
+        const saveKwLines = parseLines(target.saveMsgKeywords);
         const emojiKwLines = parseLines(target.emojiVerifyKeywords);
         const clickLines = parseLines(target.clickKeywords);
         const ignoreList = parseLines(target.ignoreKeywords);
@@ -2211,6 +2828,9 @@
                     buttonsSig: snap.buttonsSig,
                     firedDelaySig: '',
                     firedStopSig: '',
+                    firedNext: false,
+                    firedSave: false,
+                    lastEmojiSig: '',
                     firedReplies: new Set()
                 };
                 rt.msgStateMap.set(id, st);
@@ -2222,7 +2842,7 @@
             // 1. 表情/图标一致验证自动点击
             let emojiClicked = false;
             if (emojiKwLines.length && snap.buttons.length && (isBrandNew || textChanged || btnChanged)) {
-                emojiClicked = tryAutoEmojiVerify(snap, target, rt, id, emojiKwLines, useRegex, caseSens);
+                emojiClicked = tryAutoEmojiVerify(snap, target, rt, st, emojiKwLines, useRegex, caseSens);
             }
 
             // 2. 多步按钮点击链
@@ -2260,8 +2880,25 @@
 
             if (!snap.textOnly || (!isBrandNew && !textChanged)) continue;
 
-            // 3. 自动停止关键词
-            const hitStop = stopList.find(kw => matchKeyword(snap.textOnly, kw, useRegex, caseSens));
+            // 3. 保存消息到本地（在停止词和队列切换前判定，避免被提前 return/continue 跳过）
+            if (!st.firedSave) {
+                let saveReason = '';
+                if (saveKwLines.length) {
+                    const hitSave = saveKwLines.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
+                    if (hitSave) saveReason = hitSave;
+                }
+                if (!saveReason && target.queueMode && target.saveOnQueueNext && nextKwLines.length) {
+                    const hitNextSave = nextKwLines.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
+                    if (hitNextSave) saveReason = hitNextSave;
+                }
+                if (saveReason) {
+                    st.firedSave = true;
+                    saveCapturedMessage(target, rt, snap, saveReason);
+                }
+            }
+
+            // 4. 自动停止关键词
+            const hitStop = stopList.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
             if (hitStop && st.firedStopSig !== snap.textOnly) {
                 st.firedStopSig = snap.textOnly;
                 rt.stopped = true;
@@ -2274,15 +2911,26 @@
                 return;
             }
 
-            // 4. 无视关键词
-            if (ignoreList.some(kw => matchKeyword(snap.textOnly, kw, useRegex, caseSens))) {
+            // 5. 逐条队列：命中切换下一条触发词（按气泡 ID 锁定一次）
+            if (target.queueMode && nextKwLines.length && !st.firedNext) {
+                const hitNext = nextKwLines.find(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens));
+                if (hitNext) {
+                    st.firedNext = true;
+                    const stoppedAll = advanceTargetQueue(target, rt, hitNext);
+                    if (stoppedAll) return;
+                    continue;
+                }
+            }
+
+            // 6. 无视关键词
+            if (ignoreList.some(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens))) {
                 continue;
             }
 
-            // 5. 条件自动回复
+            // 7. 条件自动回复
             for (const ar of autoReplies) {
                 if (st.firedReplies.has(ar.raw)) continue;
-                if (matchKeyword(snap.textOnly, ar.pattern, useRegex, caseSens)) {
+                if (matchRuleLine(snap.textOnly, ar.pattern, useRegex, caseSens)) {
                     st.firedReplies.add(ar.raw);
                     setTimeout(async () => {
                         if (!isRunning || isPaused || isSwitchingOrBusy) return;
@@ -2295,8 +2943,8 @@
                 }
             }
 
-            // 6. 智能延迟关键词
-            if (delayList.some(kw => matchKeyword(snap.textOnly, kw, useRegex, caseSens)) && st.firedDelaySig !== snap.textOnly) {
+            // 8. 智能延迟关键词
+            if (delayList.some(kw => matchRuleLine(snap.textOnly, kw, useRegex, caseSens)) && st.firedDelaySig !== snap.textOnly) {
                 const waitSec = extractWaitSeconds(snap.textOnly);
                 if (waitSec !== null && !isNaN(waitSec) && waitSec > 0) {
                     st.firedDelaySig = snap.textOnly;
@@ -2374,7 +3022,16 @@
             checkRepliesForTarget(dueTarget);
             if (rt.stopped || Date.now() < rt.nextRunAt) return;
 
-            const res = await sendMessageToActiveDOM(dueTarget.msg.trim());
+            let textToSend = dueTarget.msg.trim();
+            let queueTag = '';
+            if (dueTarget.queueMode) {
+                const { items, index } = ensureValidQueueIndex(dueTarget);
+                if (!items.length) return;
+                textToSend = items[index];
+                queueTag = `[${index + 1}/${items.length}] `;
+            }
+
+            const res = await sendMessageToActiveDOM(textToSend);
             if (!res.ok) {
                 if (res.reason === 'draft') {
                     rt.nextRunAt = Date.now() + 1200;
@@ -2385,13 +3042,14 @@
                 return;
             }
 
+            rt.lastSentText = textToSend;
             rt.sentCount++;
             rt.isCooldown = false;
             rt.stateType = 'running';
             const nextMs = calcNextIntervalMs(dueTarget);
             rt.nextRunAt = Date.now() + nextMs;
 
-            addLog(`[${dueTarget.name}] 已发送 #${rt.sentCount}（下次 ${(nextMs / 1000).toFixed(2)}s）`);
+            addLog(`[${dueTarget.name}] ${queueTag}已发送 #${rt.sentCount}（下次 ${(nextMs / 1000).toFixed(2)}s）`);
 
             if (dueTarget.maxCount > 0 && rt.sentCount >= dueTarget.maxCount) {
                 rt.stopped = true;
@@ -2432,8 +3090,13 @@
         }
         const rt = getRuntime(nextTarget.id);
         const total = getTotalSentCount();
+        let queueInfo = '';
+        if (nextTarget.queueMode) {
+            const { items, index } = ensureValidQueueIndex(nextTarget);
+            if (items.length) queueInfo = ` · 队列 ${index + 1}/${items.length}`;
+        }
         const prefix = rt.isCooldown ? `[${nextTarget.name}] 冷却` : (active.length > 1 ? `[${nextTarget.name}] 下次` : '下次发送');
-        updateGlobalStatus(`${prefix} ${formatRemaining(minWait)} · 已发 ${total} 次`, rt.isCooldown ? 'waiting' : 'running', false);
+        updateGlobalStatus(`${prefix} ${formatRemaining(minWait)}${queueInfo} · 已发 ${total} 次`, rt.isCooldown ? 'waiting' : 'running', false);
     }
 
     function startAll() {
@@ -2451,6 +3114,12 @@
         const now = Date.now();
         runtimeMap.clear();
         enabledList.forEach(t => {
+            if (t.queueMode) {
+                ensureValidQueueIndex(t);
+                if (!parseLines(t.nextItemKeywords).length) {
+                    addLog(`[${t.name}] 提示：已开逐条队列但未填「队列切换触发词」`, 'warn');
+                }
+            }
             const rt = getRuntime(t.id);
             rt.startedAt = now;
             rt.nextRunAt = 0;
