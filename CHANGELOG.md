@@ -2,6 +2,15 @@
 
 All notable changes to **Telegram 消息助手 (`tg-auto-sender`)** will be documented in this file.
 
+## [v3.0.2] - 2026-12-25
+
+### Fixed & Improved
+- **修复油猴脚本元数据块标识**：补全标准 `// ==UserScript==` 与 `// ==/UserScript==` 标记，并补充 `@homepageURL`、`@supportURL`、`@license MIT`，确保一键安装与自动更新正常触发。
+- **修复面板初始化时机**：兼容 `document.readyState === 'complete'`，避免页面已加载完成时 `load` 事件不触发导致悬浮面板未挂载。
+- **增强自动更新稳定性**：为 GitHub API 与 Raw 检查更新请求增加超时回退机制（`8s` / `10s`），并对更新按钮节点增加空值保护。
+- **增强本地 OCR 算术验证容错**：为识别异步流程补充异常捕获并联动失败暂停提示，同时将本地识别超时从 `10s` 提升至 `20s` 以兼容视觉大模型回退。
+- **修复 Web Worker 异常资源清理**：在 `worker.onerror` 降级前主动调用 `worker.terminate()` 释放资源。
+
 ## [v3.0.1] - 2026-12
 
 ### Highlights
