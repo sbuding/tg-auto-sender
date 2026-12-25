@@ -53,7 +53,7 @@
 ### 2. 一键安装脚本
 点击下方链接，在弹出的脚本管理器页面点击 **「安装」** 即可：
 
-👉 **[点此一键安装 Telegram 消息助手 v3.0.1](https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js)**
+👉 **[点此一键安装 Telegram 消息助手 v3.0.2](https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js)**
 
 ### 3. 开始使用
 1. 打开 [Telegram Web K](https://web.telegram.org/k/) 或 [Telegram Web A](https://web.telegram.org/a/) 并登录账号。
