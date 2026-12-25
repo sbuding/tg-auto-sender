@@ -4,11 +4,18 @@ All notable changes to **Telegram 消息助手 (`tg-auto-sender`)** will be docu
 
 ## [v3.0.2] - 2026-12-25
 
-### Fixed & Improved
-- **修复油猴脚本元数据块标识**：补全标准 `// ==UserScript==` 与 `// ==/UserScript==` 标记，并补充 `@homepageURL`、`@supportURL`、`@license MIT`，确保一键安装与自动更新正常触发。
-- **修复面板初始化时机**：兼容 `document.readyState === 'complete'`，避免页面已加载完成时 `load` 事件不触发导致悬浮面板未挂载。
-- **增强自动更新稳定性**：为 GitHub API 与 Raw 检查更新请求增加超时回退机制（`8s` / `10s`），并对更新按钮节点增加空值保护。
-- **增强本地 OCR 算术验证容错**：为识别异步流程补充异常捕获并联动失败暂停提示，同时将本地识别超时从 `10s` 提升至 `20s` 以兼容视觉大模型回退。
+### ✨ 新增功能
+- **配套本地 Python 验证码识别服务（`ocr-server/`）**：
+  - 新增 `captcha_server.py`（默认监听 `127.0.0.1:8765`，提供 `GET /health` 与 `POST /solve` 接口），支持 `hybrid`（本地 `ddddocr` + OpenCV 优先，未命中自动回退 `gemini-2.5-flash`）、`gemini_only`（纯 Gemini Vision）和 `local_only`（纯离线识别）三种模式。
+  - 新增 Windows 一键启动脚本 `启动识别服务.bat`（自动生成 `config.json` 并安装依赖）、`config.example.json` 模板、`requirements.txt`、`ocr-server/README.md` 与 `.gitignore`（保护本地 API Key 不泄露）。
+- **GitHub Actions 自动迭代发布流水线（`.github/workflows/auto-release.yml`）**：
+  - 推送更新时自动执行 JS / Python 语法校验、自动同步 `README.md` 版本号徽章，并自动从 `CHANGELOG.md` 提取详细中文更新说明发布最新 Release。
+
+### 🐛 修复与优化
+- **修复油猴脚本元数据块标记（关键修复）**：补全标准 `// ==UserScript==` 与 `// ==/UserScript==` 标记，并补充 `@homepageURL`、`@license MIT`，确保一键安装与油猴自动更新正常触发。
+- **修复悬浮面板初始化时机**：兼容 `document.readyState === 'complete'`，避免页面已加载完成时 `load` 事件不触发导致面板未挂载。
+- **增强自动更新稳定性**：为 GitHub API（`8s`）与 Raw（`10s`）检查更新请求增加超时回退机制，并对更新按钮节点增加空值保护。
+- **增强本地 OCR 算术验证容错**：为 `tryAutoMathVerify` 异步识别流程补充 `catch` 异常捕获并联动失败暂停提示，同时将本地识别请求超时从 `10s` 放宽至 `20s` 以兼容视觉模型回退。
 - **修复 Web Worker 异常资源清理**：在 `worker.onerror` 降级前主动调用 `worker.terminate()` 释放资源。
 
 ## [v3.0.1] - 2026-12
