@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
-// @version      3.0.1
+// @version      3.0.2
 // @description  Liquid Glass 液态玻璃悬浮面板：多用户高精度定时发送、自定义逐条队列、排队消息实时存本地、本地OCR高速图片算术验证、表情一致验证、多步按钮链、运行日志、每日签到与一键更新
 // @author       sbuding
 // @match        https://web.telegram.org/k/*
