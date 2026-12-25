@@ -1,4 +1,4 @@
-// UserScript
+// ==UserScript==
 // @name         Telegram消息助手
 // @namespace    https://github.com/sbuding/tg-auto-sender
 // @version      3.0.1
@@ -19,7 +19,9 @@
 // @connect      raw.githubusercontent.com
 // @connect      127.0.0.1
 // @connect      localhost
-// /UserScript
+// @homepageURL  https://github.com/sbuding/tg-auto-sender
+// @license      MIT
+// ==/UserScript==
 
 (function () {
 'use strict';
@@ -150,6 +152,7 @@ const workerTimer = (() => {
             };
             worker.onerror = () => {
                 useFallback = true;
+                try { if (worker) worker.terminate(); } catch (e) {}
                 worker = null;
                 activeHandles.forEach((h) => {
                     if (!h.nativeId) h.nativeId = window.setInterval(h.cb, h.ms);
@@ -660,7 +663,7 @@ function requestLocalOcrSolve(imageBase64, options) {
             url: getOcrSolveUrl(),
             headers: { 'Content-Type': 'application/json' },
             data: JSON.stringify({ image: imageBase64, options }),
-            timeout: 10000,
+            timeout: 20000,
             onload: (res) => {
                 if (res.status !== 200) {
                     resolve({ ok: false, error: `HTTP ${res.status}` });
@@ -3074,6 +3077,9 @@ function tryAutoMathVerify(bubbleEl, snap, target, rt, st, mathKwLines, useRegex
             const msTag = res.ms ? ` (${res.ms}ms)` : '';
             addLog(`[${target.name}] 算术验证识别「${exprLabel}」${msTag}，已点击「${ansStr}」`, 'success');
             updateGlobalStatus(`[${target.name}] 算术验证已点「${ansStr}」${msTag}`, 'running', true);
+        } catch (err) {
+            st.lastMathSig = '';
+            handleMathFail(err && err.message ? err.message : '识别过程发生异常');
         } finally {
             st.mathInFlight = false;
         }
@@ -3862,8 +3868,9 @@ function handleRemoteScriptText(rawText, currentVer, silent) {
         return;
     }
     const remoteVer = match[1].trim();
+    const updateBtn = shadow ? shadow.getElementById('tg-as-update-btn') : null;
     if (isNewerVersion(remoteVer, currentVer)) {
-        shadow.getElementById('tg-as-update-btn').classList.add('has-update');
+        if (updateBtn) updateBtn.classList.add('has-update');
         addLog(`检测到新版本 v${remoteVer}`, 'success');
         if (!silent) {
             updateGlobalStatus(`发现新版本 v${remoteVer}，正在打开安装页...`, 'running', true);
@@ -3874,7 +3881,7 @@ function handleRemoteScriptText(rawText, currentVer, silent) {
             }
         }
     } else {
-        shadow.getElementById('tg-as-update-btn').classList.remove('has-update');
+        if (updateBtn) updateBtn.classList.remove('has-update');
         if (!silent) updateGlobalStatus(`当前已是最新版本 (v${currentVer})`, currentStateType, true);
     }
 }
@@ -3890,6 +3897,10 @@ function checkUpdateFromRaw(currentVer, silent) {
         },
         onerror: () => {
             if (!silent) updateGlobalStatus('网络请求失败，请检查代理', 'error', true);
+        },
+        timeout: 10000,
+        ontimeout: () => {
+            if (!silent) updateGlobalStatus('检查更新超时，请稍后重试', 'error', true);
         }
     });
 }
@@ -3910,13 +3921,21 @@ function checkUpdate(silent = false) {
                 checkUpdateFromRaw(currentVer, silent);
             }
         },
-        onerror: () => checkUpdateFromRaw(currentVer, silent)
+        onerror: () => checkUpdateFromRaw(currentVer, silent),
+        timeout: 8000,
+        ontimeout: () => checkUpdateFromRaw(currentVer, silent)
     });
 }
 
-window.addEventListener('load', () => {
+function scheduleInitUI() {
     setTimeout(createUI, 1500);
-});
+}
+
+if (document.readyState === 'complete') {
+    scheduleInitUI();
+} else {
+    window.addEventListener('load', scheduleInitUI, { once: true });
+}
 
 
 })();
