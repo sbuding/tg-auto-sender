@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "port": 8765,
+  "mode": "hybrid",
+  "gemini_api_key": "",
+  "gemini_model": "gemini-2.5-flash",
+  "gemini_proxy": "",
+  "timeout_sec": 15
+}
