@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'tg-auto-sender.user.js'
+      - 'ocr-server/captcha_server.py'
       - '.github/workflows/auto-release.yml'
   workflow_dispatch:
 
@@ -21,8 +22,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Syntax check userscript
-        run: node --check tg-auto-sender.user.js
+      - name: Syntax check userscript and Python OCR server
+        run: |
+          node --check tg-auto-sender.user.js
+          if [ -f ocr-server/captcha_server.py ]; then
+            python3 -m py_compile ocr-server/captcha_server.py
+          fi
 
       - name: Extract version and check tag
         id: meta
@@ -55,11 +60,10 @@ jobs:
               text = f.read()
           new_text = re.sub(r'一键安装脚本-v[0-9]+\.[0-9]+\.[0-9]+', f'一键安装脚本-v{ver}', text)
           new_text = re.sub(r'Version-[0-9]+\.[0-9]+\.[0-9]+-blue', f'Version-{ver}-blue', new_text)
-          new_text = re.sub(r'Telegram 消息助手 v[0-9]+\.[0-9]+\.[0-9]+', f'Telegram 消息助手 v{ver}', text)
+          new_text = re.sub(r'Telegram 消息助手 v[0-9]+\.[0-9]+\.[0-9]+', f'Telegram 消息助手 v{ver}', new_text)
           if new_text != text:
               with open("README.md", "w", encoding="utf-8") as f:
                   f.write(new_text)
-              print(f"Updated README.md to v{ver}")
           EOF
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -76,18 +80,29 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-          if [ -n "$PREV_TAG" ]; then
-            CHANGES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges | grep -v '\[skip ci\]' || true)
-          else
-            CHANGES=$(git log -n 5 --pretty=format:"- %s (%h)" --no-merges | grep -v '\[skip ci\]' || true)
-          fi
-          cat << EOF > release_notes.md
-          ## 🚀 一键安装
-          👉 [点击安装 Telegram 消息助手 v${VERSION}](https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js)（需先安装 Tampermonkey 或 Violentmonkey）
-
-          ## 📝 更新内容
-          ${CHANGES:-"- 常规优化与版本更新"}
+          python3 - << 'EOF'
+          import os, re, subprocess
+          ver = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          notes = ""
+          if os.path.exists("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  cl = f.read()
+              m = re.search(rf"^##\s+\[?v?{re.escape(ver)}\]?.*?\n(.*?)(?=^##\s+|\Z)", cl, re.M | re.S)
+              if m:
+                  notes = m.group(1).strip()
+          if not notes:
+              prev = subprocess.run(["git", "describe", "--tags", "--abbrev=0"], capture_output=True, text=True).stdout.strip()
+              rng = f"{prev}..HEAD" if prev else "-n 8"
+              cmd = ["git", "log", rng, "--pretty=format:- %s (%h)", "--no-merges"] if prev else ["git", "log", "-n 8", "--pretty=format:- %s (%h)", "--no-merges"]
+              lines = [l for l in subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines() if "[skip ci]" not in l]
+              notes = "## 📝 更新内容\n" + ("\n".join(lines) if lines else "- 常规优化与版本更新")
+          header = (
+              "## 🚀 一键安装\n"
+              f"👉 [点击安装 Telegram 消息助手 v{ver}](https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js)（需先安装 Tampermonkey 或 Violentmonkey）\n\n"
+          )
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(header + notes + "\n")
           EOF
           gh release create "$TAG" \
             --target main \
