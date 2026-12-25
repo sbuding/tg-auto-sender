@@ -1,1 +1,96 @@
+name: Auto Release & Sync Version
 
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'tg-auto-sender.user.js'
+      - '.github/workflows/auto-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  validate-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Syntax check userscript
+        run: node --check tg-auto-sender.user.js
+
+      - name: Extract version and check tag
+        id: meta
+        run: |
+          VERSION=$(grep -m1 -E '^//\s*@version\s+' tg-auto-sender.user.js | awk '{print $NF}' | tr -d '\r')
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Could not find @version in tg-auto-sender.user.js"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag $TAG already exists. Skipping release."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "New version detected: $TAG"
+          fi
+
+      - name: Sync version in README.md
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - << 'EOF'
+          import os, re
+          ver = os.environ["VERSION"]
+          with open("README.md", "r", encoding="utf-8") as f:
+              text = f.read()
+          new_text = re.sub(r'一键安装脚本-v[0-9]+\.[0-9]+\.[0-9]+', f'一键安装脚本-v{ver}', text)
+          new_text = re.sub(r'Version-[0-9]+\.[0-9]+\.[0-9]+-blue', f'Version-{ver}-blue', new_text)
+          new_text = re.sub(r'Telegram 消息助手 v[0-9]+\.[0-9]+\.[0-9]+', f'Telegram 消息助手 v{ver}', text)
+          if new_text != text:
+              with open("README.md", "w", encoding="utf-8") as f:
+                  f.write(new_text)
+              print(f"Updated README.md to v{ver}")
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet README.md; then
+            git add README.md
+            git commit -m "docs: sync README version to v${VERSION} [skip ci]"
+            git push origin main
+          fi
+
+      - name: Create GitHub Release
+        if: steps.meta.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          if [ -n "$PREV_TAG" ]; then
+            CHANGES=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges | grep -v '\[skip ci\]' || true)
+          else
+            CHANGES=$(git log -n 5 --pretty=format:"- %s (%h)" --no-merges | grep -v '\[skip ci\]' || true)
+          fi
+          cat << EOF > release_notes.md
+          ## 🚀 一键安装
+          👉 [点击安装 Telegram 消息助手 v${VERSION}](https://raw.githubusercontent.com/sbuding/tg-auto-sender/main/tg-auto-sender.user.js)（需先安装 Tampermonkey 或 Violentmonkey）
+
+          ## 📝 更新内容
+          ${CHANGES:-"- 常规优化与版本更新"}
+          EOF
+          gh release create "$TAG" \
+            --target main \
+            --title "${TAG} - Telegram 消息助手" \
+            --notes-file release_notes.md \
+            --latest
